@@ -1,0 +1,6 @@
+{
+  "name": "Megaphone",
+  "description": "Real-time low-latency megaphone app routing your phone microphone to a Bluetooth speaker with volume, input gain, mute, and background service support.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

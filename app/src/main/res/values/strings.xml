@@ -1,0 +1,60 @@
+<resources>
+    <string name="app_name">Megaphone</string>
+    <string name="status_standby">STANDBY</string>
+    <string name="status_live">ON AIR</string>
+    <string name="status_muted">MUTED</string>
+    <string name="status_connecting">ROUTING…</string>
+
+    <string name="tap_to_speak">TAP TO SPEAK</string>
+    <string name="broadcasting_live">BROADCASTING</string>
+    <string name="mic_is_muted">MIC MUTED</string>
+
+    <string name="bluetooth_route_title">Bluetooth Speaker</string>
+    <string name="bluetooth_connected_fmt">Connected: %1$s</string>
+    <string name="bluetooth_ready_fmt">Ready: %1$s</string>
+    <string name="bluetooth_no_device">No Bluetooth speaker detected</string>
+    <string name="bluetooth_permission_needed">Bluetooth permission needed to inspect devices</string>
+    <string name="bluetooth_open_settings">Pair Speaker</string>
+    <string name="bluetooth_connection_toggle_desc">Toggle Bluetooth speaker routing</string>
+
+    <string name="output_route_speaker">Phone Speaker (Wired / Built-in)</string>
+    <string name="output_route_wired">Wired Headset / Line Out</string>
+
+    <string name="mute_button_mute">Mute Mic</string>
+    <string name="mute_button_unmute">Unmute Mic</string>
+
+    <string name="volume_label">Speaker Volume</string>
+    <string name="gain_label">Input Gain</string>
+    <string name="gain_preset_normal">0 dB</string>
+    <string name="gain_preset_boost">+6 dB</string>
+    <string name="gain_preset_high">+12 dB</string>
+    <string name="gain_preset_mega">+18 dB</string>
+
+    <string name="mode_low_latency_sco">Low-Latency Voice Route (SCO/LE)</string>
+    <string name="mode_low_latency_sco_desc">Uses HFP/LE call channel for lower delay on supported speakers; turn off for standard A2DP music speakers</string>
+    <string name="mode_echo_guard">Feedback &amp; Noise Guard</string>
+    <string name="mode_echo_guard_desc">Applies acoustic echo cancellation and noise suppression to reduce speaker squeal</string>
+
+    <string name="background_active_badge">Background Audio Active</string>
+    <string name="background_ready_badge">Background Ready</string>
+
+    <string name="permission_mic_title">Microphone Access Required</string>
+    <string name="permission_mic_body">Megaphone needs access to your phone microphone to stream your voice to your Bluetooth speaker in real time.</string>
+    <string name="permission_grant_button">Allow Microphone</string>
+
+    <string name="notification_channel_name">Megaphone Live Broadcast</string>
+    <string name="notification_channel_desc">Keeps microphone-to-speaker audio streaming active in the background</string>
+    <string name="notification_title_live">Megaphone Live</string>
+    <string name="notification_title_muted">Megaphone Muted</string>
+    <string name="notification_text_route_fmt">Routing phone mic to %1$s</string>
+    <string name="notification_action_mute">Mute</string>
+    <string name="notification_action_unmute">Unmute</string>
+    <string name="notification_action_stop">Stop</string>
+
+    <string name="diagnostics_title">Audio Engine &amp; Setup</string>
+    <string name="cd_toggle_theme">Toggle dark or light theme</string>
+    <string name="cd_audio_settings">Open audio engine settings</string>
+    <string name="cd_master_power">Toggle live megaphone microphone</string>
+    <string name="cd_mute_mic">Toggle microphone mute</string>
+    <string name="cd_bluetooth_icon">Bluetooth speaker status</string>
+</resources>

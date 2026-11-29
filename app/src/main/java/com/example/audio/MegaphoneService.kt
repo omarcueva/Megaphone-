@@ -1,0 +1,304 @@
+package com.example.audio
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.example.MainActivity
+import com.example.R
+import com.example.data.MegaphonePreferences
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
+
+class MegaphoneService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    private lateinit var router: BluetoothAudioRouter
+    private lateinit var audioEngine: MegaphoneAudioEngine
+    private lateinit var preferences: MegaphonePreferences
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        router = BluetoothAudioRouter(applicationContext)
+        router.startMonitoring()
+        audioEngine = MegaphoneAudioEngine(applicationContext, router)
+        preferences = MegaphonePreferences(applicationContext)
+
+        serviceScope.launch {
+            preferences.settingsFlow.collectLatest { settings ->
+                val currentMute = MegaphoneStateHolder.state.value.isMuted
+                audioEngine.updateMixControls(
+                    volume = settings.outputVolume,
+                    gainDb = settings.inputGainDb,
+                    muted = currentMute
+                )
+                audioEngine.updateRoutingOptions(
+                    bluetoothEnabled = settings.bluetoothRouteEnabled,
+                    lowLatencySco = settings.lowLatencyScoMode,
+                    echoFilter = settings.echoFilterEnabled
+                )
+            }
+        }
+
+        serviceScope.launch {
+            MegaphoneStateHolder.state
+                .map { Triple(it.isBroadcasting, it.isMuted, it.routeState.activeOutputName) }
+                .distinctUntilChanged()
+                .collectLatest { (broadcasting, _, _) ->
+                    if (broadcasting) {
+                        updateNotification()
+                    }
+                }
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_START -> startBroadcast()
+            ACTION_STOP -> stopBroadcast()
+            ACTION_TOGGLE_MUTE -> {
+                val nextMuted = !MegaphoneStateHolder.state.value.isMuted
+                val vol = MegaphoneStateHolder.state.value.outputVolume
+                val gain = MegaphoneStateHolder.state.value.inputGainDb
+                audioEngine.updateMixControls(vol, gain, nextMuted)
+                updateNotification()
+            }
+            ACTION_SET_MUTE -> {
+                val nextMuted = intent.getBooleanExtra(EXTRA_MUTED, false)
+                val vol = MegaphoneStateHolder.state.value.outputVolume
+                val gain = MegaphoneStateHolder.state.value.inputGainDb
+                audioEngine.updateMixControls(vol, gain, nextMuted)
+                updateNotification()
+            }
+            ACTION_REFRESH_ROUTE -> {
+                router.refreshDevices()
+                val current = MegaphoneStateHolder.state.value
+                audioEngine.updateRoutingOptions(
+                    bluetoothEnabled = current.routeState.bluetoothRouteEnabled,
+                    lowLatencySco = current.lowLatencyScoMode,
+                    echoFilter = current.echoFilterEnabled
+                )
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun startBroadcast() {
+        if (ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.RECORD_AUDIO
+            ) != PackageManager.PERMISSION_GRANTED
+        ) {
+            MegaphoneStateHolder.update {
+                it.copy(
+                    isBroadcasting = false,
+                    errorMessage = getString(R.string.permission_mic_body)
+                )
+            }
+            stopSelf()
+            return
+        }
+
+        acquireWakeLock()
+
+        val notification = buildNotification()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+
+        val started = audioEngine.start()
+        if (!started) {
+            stopBroadcast()
+        } else {
+            updateNotification()
+        }
+    }
+
+    private fun stopBroadcast() {
+        audioEngine.stop()
+        releaseWakeLock()
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock?.isHeld == true) return
+        val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+        wakeLock = powerManager.newWakeLock(
+            PowerManager.PARTIAL_WAKE_LOCK,
+            "Megaphone::AudioStreamWakeLock"
+        ).apply {
+            setReferenceCounted(false)
+            acquire(4 * 60 * 60 * 1000L) // Safety timeout of 4 hours
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            if (wakeLock?.isHeld == true) {
+                wakeLock?.release()
+            }
+        }
+        wakeLock = null
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                getString(R.string.notification_channel_name),
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = getString(R.string.notification_channel_desc)
+                setShowBadge(false)
+            }
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    private fun updateNotification() {
+        val manager = getSystemService(NotificationManager::class.java)
+        manager.notify(NOTIFICATION_ID, buildNotification())
+    }
+
+    private fun buildNotification(): Notification {
+        val state = MegaphoneStateHolder.state.value
+        val openAppIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val contentPendingIntent = PendingIntent.getActivity(
+            this,
+            0,
+            openAppIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val muteIntent = Intent(this, MegaphoneService::class.java).apply {
+            action = ACTION_TOGGLE_MUTE
+        }
+        val mutePendingIntent = PendingIntent.getService(
+            this,
+            1,
+            muteIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val stopIntent = Intent(this, MegaphoneService::class.java).apply {
+            action = ACTION_STOP
+        }
+        val stopPendingIntent = PendingIntent.getService(
+            this,
+            2,
+            stopIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val title = if (state.isMuted) {
+            getString(R.string.notification_title_muted)
+        } else {
+            getString(R.string.notification_title_live)
+        }
+        val routeText = getString(
+            R.string.notification_text_route_fmt,
+            state.routeState.activeOutputName
+        )
+        val muteActionTitle = if (state.isMuted) {
+            getString(R.string.notification_action_unmute)
+        } else {
+            getString(R.string.notification_action_mute)
+        }
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_megaphone_notif)
+            .setContentTitle(title)
+            .setContentText(routeText)
+            .setContentIntent(contentPendingIntent)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setCategory(NotificationCompat.CATEGORY_SERVICE)
+            .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .addAction(0, muteActionTitle, mutePendingIntent)
+            .addAction(0, getString(R.string.notification_action_stop), stopPendingIntent)
+            .build()
+    }
+
+    override fun onDestroy() {
+        audioEngine.stop()
+        router.stopMonitoring()
+        releaseWakeLock()
+        serviceScope.cancel()
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        private const val CHANNEL_ID = "megaphone_live_channel"
+        private const val NOTIFICATION_ID = 4201
+
+        const val ACTION_START = "com.example.action.MEGAPHONE_START"
+        const val ACTION_STOP = "com.example.action.MEGAPHONE_STOP"
+        const val ACTION_TOGGLE_MUTE = "com.example.action.MEGAPHONE_TOGGLE_MUTE"
+        const val ACTION_SET_MUTE = "com.example.action.MEGAPHONE_SET_MUTE"
+        const val ACTION_REFRESH_ROUTE = "com.example.action.MEGAPHONE_REFRESH_ROUTE"
+        const val EXTRA_MUTED = "extra_muted"
+
+        fun start(context: Context) {
+            val intent = Intent(context, MegaphoneService::class.java).apply {
+                action = ACTION_START
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stop(context: Context) {
+            val intent = Intent(context, MegaphoneService::class.java).apply {
+                action = ACTION_STOP
+            }
+            context.startService(intent)
+        }
+
+        fun setMuted(context: Context, muted: Boolean) {
+            val intent = Intent(context, MegaphoneService::class.java).apply {
+                action = ACTION_SET_MUTE
+                putExtra(EXTRA_MUTED, muted)
+            }
+            context.startService(intent)
+        }
+
+        fun refreshRoute(context: Context) {
+            val intent = Intent(context, MegaphoneService::class.java).apply {
+                action = ACTION_REFRESH_ROUTE
+            }
+            context.startService(intent)
+        }
+    }
+}
