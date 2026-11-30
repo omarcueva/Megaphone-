@@ -166,8 +166,16 @@ fun AudioSettingsSheet(
                     }
 
                     DiagnosticRow("Active Output", engineState.routeState.activeOutputName)
-                    DiagnosticRow("Sample Rate", "${engineState.sampleRateHz} Hz")
-                    DiagnosticRow("Burst Size", "${engineState.bufferFrames} frames (~${engineState.estimatedLatencyMs} ms)")
+                    DiagnosticRow("Sample Rate", "${engineState.sampleRateHz} Hz (Native)")
+                    DiagnosticRow("App Buffer", "${engineState.activeBufferFrames} frames (~${engineState.estimatedLatencyMs} ms)")
+                    DiagnosticRow(
+                        "BT Voice/LE Route",
+                        if (engineState.routeState.supportsLowLatencyCommBt) {
+                            "Supported (Low-Latency Active)"
+                        } else {
+                            "Speaker is A2DP-only (fast-path)"
+                        }
+                    )
                     DiagnosticRow(
                         "Bluetooth Devices",
                         if (engineState.routeState.availableBluetoothDevices.isEmpty()) {

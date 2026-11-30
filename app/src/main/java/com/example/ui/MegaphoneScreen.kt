@@ -209,9 +209,11 @@ fun MegaphoneScreen(
                             ) {
                                 BluetoothRouteBar(
                                     routeState = engine.routeState,
+                                    lowLatencyScoMode = engine.lowLatencyScoMode,
                                     hasBluetoothPermission = uiState.hasBluetoothPermission,
                                     isConnecting = engine.isConnectingRoute,
                                     onToggleBluetoothRoute = onToggleBluetoothRoute,
+                                    onToggleLowLatencySco = onToggleLowLatencySco,
                                     onOpenBluetoothSettings = openBtSettings,
                                     onRequestBluetoothPermission = requestBtPermission
                                 )
@@ -244,9 +246,11 @@ fun MegaphoneScreen(
                     } else {
                         BluetoothRouteBar(
                             routeState = engine.routeState,
+                            lowLatencyScoMode = engine.lowLatencyScoMode,
                             hasBluetoothPermission = uiState.hasBluetoothPermission,
                             isConnecting = engine.isConnectingRoute,
                             onToggleBluetoothRoute = onToggleBluetoothRoute,
+                            onToggleLowLatencySco = onToggleLowLatencySco,
                             onOpenBluetoothSettings = openBtSettings,
                             onRequestBluetoothPermission = requestBtPermission
                         )

@@ -21,7 +21,10 @@ import androidx.compose.material.icons.rounded.BluetoothDisabled
 import androidx.compose.material.icons.rounded.Headphones
 import androidx.compose.material.icons.rounded.OpenInNew
 import androidx.compose.material.icons.rounded.Speaker
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.FilterChipDefaults
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -33,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
@@ -42,13 +46,17 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.audio.AudioRouteState
 import com.example.audio.OutputRouteType
+import com.example.ui.theme.LiveEmerald
+import com.example.ui.theme.PeakAmber
 
 @Composable
 fun BluetoothRouteBar(
     routeState: AudioRouteState,
+    lowLatencyScoMode: Boolean,
     hasBluetoothPermission: Boolean,
     isConnecting: Boolean,
     onToggleBluetoothRoute: (Boolean) -> Unit,
+    onToggleLowLatencySco: (Boolean) -> Unit,
     onOpenBluetoothSettings: () -> Unit,
     onRequestBluetoothPermission: () -> Unit,
     modifier: Modifier = Modifier
@@ -70,10 +78,10 @@ fun BluetoothRouteBar(
     }
 
     val routeBadgeText = when (routeState.activeRouteType) {
-        OutputRouteType.BLUETOOTH_A2DP -> "BT A2DP"
-        OutputRouteType.BLUETOOTH_SCO -> "BT SCO"
-        OutputRouteType.BLUETOOTH_BLE -> "BLE AUDIO"
-        OutputRouteType.WIRED_HEADSET -> "WIRED"
+        OutputRouteType.BLUETOOTH_A2DP -> "BT A2DP (~180ms HW)"
+        OutputRouteType.BLUETOOTH_SCO -> "BT SCO LOW-LAT"
+        OutputRouteType.BLUETOOTH_BLE -> "BLE AUDIO LOW-LAT"
+        OutputRouteType.WIRED_HEADSET -> "WIRED ZERO-LAG"
         OutputRouteType.PHONE_SPEAKER -> "SPEAKER"
         OutputRouteType.NONE -> "OFF"
     }
@@ -191,6 +199,65 @@ fun BluetoothRouteBar(
                         uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant
                     )
                 )
+            }
+
+            // Direct Bluetooth Latency Mode switcher & honest A2DP hardware-buffer guidance
+            if (isBtActive) {
+                if (routeState.supportsLowLatencyCommBt && routeState.activeRouteType != OutputRouteType.BLUETOOTH_BLE) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        FilterChip(
+                            selected = !lowLatencyScoMode,
+                            onClick = { onToggleLowLatencySco(false) },
+                            label = {
+                                Text(
+                                    text = "Clean Audio (A2DP)",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("bt_mode_a2dp_chip"),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = MaterialTheme.colorScheme.secondaryContainer,
+                                selectedLabelColor = Color.White
+                            )
+                        )
+                        FilterChip(
+                            selected = lowLatencyScoMode,
+                            onClick = { onToggleLowLatencySco(true) },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.Speed,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            },
+                            label = {
+                                Text(
+                                    text = "Low-Lag Call (SCO)",
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            },
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("bt_mode_sco_chip"),
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = LiveEmerald.copy(alpha = 0.22f),
+                                selectedLabelColor = LiveEmerald
+                            )
+                        )
+                    }
+                } else if (routeState.activeRouteType == OutputRouteType.BLUETOOTH_A2DP) {
+                    Text(
+                        text = stringResource(R.string.a2dp_hardware_latency_note),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = PeakAmber
+                    )
+                }
             }
 
             if (!hasBluetoothPermission || !routeState.bluetoothConnected) {

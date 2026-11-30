@@ -16,8 +16,11 @@ import android.os.Build
 import android.os.Process
 import androidx.core.content.ContextCompat
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 class MegaphoneAudioEngine(
     private val context: Context,
@@ -44,7 +47,7 @@ class MegaphoneAudioEngine(
     private var lowLatencyScoMode: Boolean = false
 
     @Volatile
-    private var echoFilterEnabled: Boolean = true
+    private var echoFilterEnabled: Boolean = false
 
     fun isRunning(): Boolean = running.get()
 
@@ -110,7 +113,6 @@ class MegaphoneAudioEngine(
         }
 
         MegaphoneStateHolder.clearError()
-        router.configureRoute(bluetoothRouteEnabled, lowLatencyScoMode, broadcasting = true)
 
         workerThread = Thread(::runAudioLoop, "MegaphoneAudioThread").apply {
             priority = Thread.MAX_PRIORITY
@@ -146,47 +148,43 @@ class MegaphoneAudioEngine(
     private fun runAudioLoop() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
 
+        val usingCommBt = router.configureRoute(
+            bluetoothEnabled = bluetoothRouteEnabled,
+            lowLatencySco = lowLatencyScoMode,
+            broadcasting = true
+        )
+
         val nativeSampleRate = audioManager
             .getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)
             ?.toIntOrNull()
             ?.takeIf { it in 16000..96000 }
             ?: 48000
 
-        val framesPerBurst = audioManager
+        // Classic SCO HFP runs cleanly at 16 kHz wideband speech; A2DP, BLE Audio, and wired run at native 48 kHz
+        val usingClassicSco = usingCommBt && lowLatencyScoMode && !router.hasBleAudioOutput()
+        val sampleRate = if (usingClassicSco) 16000 else nativeSampleRate
+
+        val nativeFramesPerBurst = audioManager
             .getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)
             ?.toIntOrNull()
             ?.takeIf { it in 64..2048 }
-            ?: 256
+            ?: 192
 
-        // In low-latency SCO mode, 16 kHz / 48 kHz mono works reliably; keep native rate and let AudioTrack resample if needed
-        val sampleRate = if (lowLatencyScoMode && bluetoothRouteEnabled) {
-            16000
-        } else {
-            nativeSampleRate
-        }
+        // Scale burst frame count proportionally to sampleRate so 16kHz SCO stays at ~4ms per chunk
+        val chunkFrames = max(64, (nativeFramesPerBurst * sampleRate) / nativeSampleRate)
 
-        val useFloatEncoding = true
         var audioRecord: AudioRecord? = null
         var audioTrack: AudioTrack? = null
         var aec: AcousticEchoCanceler? = null
         var ns: NoiseSuppressor? = null
-        var activeFloatMode = useFloatEncoding
 
         try {
-            val floatRecord = createAudioRecord(sampleRate, framesPerBurst, AudioFormat.ENCODING_PCM_FLOAT)
-            val floatTrack = createAudioTrack(sampleRate, framesPerBurst, AudioFormat.ENCODING_PCM_FLOAT)
-
-            if (floatRecord != null && floatTrack != null) {
-                audioRecord = floatRecord
-                audioTrack = floatTrack
-                activeFloatMode = true
-            } else {
-                floatRecord?.release()
-                floatTrack?.release()
-                audioRecord = createAudioRecord(sampleRate, framesPerBurst, AudioFormat.ENCODING_PCM_16BIT)
-                audioTrack = createAudioTrack(sampleRate, framesPerBurst, AudioFormat.ENCODING_PCM_16BIT)
-                activeFloatMode = false
-            }
+            audioRecord = createAudioRecord(sampleRate, chunkFrames)
+            audioTrack = createAudioTrack(
+                sampleRate = sampleRate,
+                chunkFrames = chunkFrames,
+                useCommUsage = usingCommBt
+            )
 
             if (audioRecord == null || audioTrack == null) {
                 MegaphoneStateHolder.update {
@@ -204,25 +202,32 @@ class MegaphoneAudioEngine(
                 audioRecord.setPreferredDevice(builtInMic)
             }
 
-            // Route output to the preferred Bluetooth speaker when BT routing is enabled
+            // Route output directly to the preferred Bluetooth speaker when BT routing is enabled
             router.findPreferredOutputDevice(
                 bluetoothEnabled = bluetoothRouteEnabled,
-                preferSco = lowLatencyScoMode
+                preferSco = usingCommBt
             )?.let { targetOutput ->
                 audioTrack.setPreferredDevice(targetOutput)
             }
 
-            // Attach hardware Echo Canceler and Noise Suppressor if available
+            // Tune AudioTrack playout buffer down to minimal glitch-free burst count:
+            // 2 bursts on wired/BLE (~8ms), 3 bursts on A2DP (~12ms), 4 bursts on SCO (~16ms).
+            // Adaptive underrun guard will step up by 1 burst automatically if a specific device needs it.
+            val capacityFrames = audioTrack.bufferCapacityInFrames
+            val burstMultiplier = when {
+                usingClassicSco -> 4
+                bluetoothRouteEnabled && !router.hasBleAudioOutput() -> 3
+                else -> 2
+            }
+            val targetFrames = min(chunkFrames * burstMultiplier, capacityFrames)
+            val tunedFrames = audioTrack.setBufferSizeInFrames(targetFrames)
+                .takeIf { it > 0 }
+                ?: capacityFrames
+
             val aecSupported = AcousticEchoCanceler.isAvailable()
             val nsSupported = NoiseSuppressor.isAvailable()
+            // Hardware AEC/NS adds 25-50ms HAL lookahead; only attach when user enables Feedback Guard
             if (echoFilterEnabled) {
-                if (aecSupported) {
-                    aec = runCatching {
-                        AcousticEchoCanceler.create(audioRecord.audioSessionId)?.apply {
-                            enabled = true
-                        }
-                    }.getOrNull()
-                }
                 if (nsSupported) {
                     ns = runCatching {
                         NoiseSuppressor.create(audioRecord.audioSessionId)?.apply {
@@ -230,9 +235,16 @@ class MegaphoneAudioEngine(
                         }
                     }.getOrNull()
                 }
+                if (aecSupported) {
+                    aec = runCatching {
+                        AcousticEchoCanceler.create(audioRecord.audioSessionId)?.apply {
+                            enabled = true
+                        }
+                    }.getOrNull()
+                }
             }
 
-            val estimatedLatencyMs = ((framesPerBurst * 2f) / sampleRate * 1000f)
+            val estimatedLatencyMs = ((tunedFrames.toFloat() / sampleRate) * 1000f)
                 .roundToInt()
                 .coerceAtLeast(4)
 
@@ -241,7 +253,8 @@ class MegaphoneAudioEngine(
                     isBroadcasting = true,
                     isConnectingRoute = false,
                     sampleRateHz = sampleRate,
-                    bufferFrames = framesPerBurst,
+                    bufferFrames = chunkFrames,
+                    activeBufferFrames = tunedFrames,
                     estimatedLatencyMs = estimatedLatencyMs,
                     aecSupported = aecSupported,
                     nsSupported = nsSupported
@@ -251,11 +264,13 @@ class MegaphoneAudioEngine(
             audioRecord.startRecording()
             audioTrack.play()
 
-            if (activeFloatMode) {
-                streamFloatLoop(audioRecord, audioTrack, framesPerBurst)
-            } else {
-                streamPcm16Loop(audioRecord, audioTrack, framesPerBurst)
-            }
+            streamPcm16CleanLoop(
+                audioRecord = audioRecord,
+                audioTrack = audioTrack,
+                chunkFrames = chunkFrames,
+                sampleRate = sampleRate,
+                initialBufferFrames = tunedFrames
+            )
         } catch (t: Throwable) {
             MegaphoneStateHolder.update {
                 it.copy(
@@ -288,66 +303,28 @@ class MegaphoneAudioEngine(
         }
     }
 
-    private fun streamFloatLoop(
+    private fun streamPcm16CleanLoop(
         audioRecord: AudioRecord,
         audioTrack: AudioTrack,
-        chunkFrames: Int
-    ) {
-        val buffer = FloatArray(chunkFrames)
-        var lastMeterUpdateNs = 0L
-
-        while (running.get()) {
-            val readCount = audioRecord.read(buffer, 0, buffer.size, AudioRecord.READ_BLOCKING)
-            if (readCount <= 0) continue
-
-            val gainLinear = AudioDsp.dbToLinearGain(inputGainDb)
-            val vol = outputVolume
-            val muted = isMuted
-
-            var sumSquares = 0.0
-            var peak = 0f
-
-            for (i in 0 until readCount) {
-                val raw = buffer[i]
-                val processed = AudioDsp.processSample(
-                    sample = raw,
-                    gainLinear = gainLinear,
-                    volumeLinear = vol,
-                    isMuted = muted
-                )
-                buffer[i] = processed
-
-                val metered = if (muted) 0f else raw * gainLinear
-                val absSample = kotlin.math.abs(metered)
-                if (absSample > peak) peak = absSample
-                sumSquares += metered * metered.toDouble()
-            }
-
-            audioTrack.write(buffer, 0, readCount, AudioTrack.WRITE_BLOCKING)
-
-            val now = System.nanoTime()
-            if (now - lastMeterUpdateNs >= 33_000_000L) {
-                lastMeterUpdateNs = now
-                val rms = kotlin.math.sqrt(sumSquares / readCount).toFloat()
-                val dbfs = AudioDsp.rmsToDbfs(rms)
-                val meter = AudioDsp.dbfsToNormalizedMeter(dbfs)
-                MegaphoneStateHolder.update {
-                    it.copy(
-                        vuLevel = meter,
-                        peakDbfs = dbfs,
-                        isClipping = !muted && peak >= 0.96f
-                    )
-                }
-            }
-        }
-    }
-
-    private fun streamPcm16Loop(
-        audioRecord: AudioRecord,
-        audioTrack: AudioTrack,
-        chunkFrames: Int
+        chunkFrames: Int,
+        sampleRate: Int,
+        initialBufferFrames: Int
     ) {
         val shortBuffer = ShortArray(chunkFrames)
+        val drainBuffer = ShortArray(chunkFrames)
+        val dspChain = MicrophoneDspChain(sampleRate)
+
+        // Flush startup warmup frames once BEFORE streaming begins
+        var startupFlushLoops = 0
+        while (running.get() && startupFlushLoops < 4) {
+            val drained = audioRecord.read(drainBuffer, 0, drainBuffer.size, AudioRecord.READ_NON_BLOCKING)
+            if (drained <= 0) break
+            startupFlushLoops++
+        }
+
+        var activeBufferFrames = initialBufferFrames
+        val maxBufferFrames = audioTrack.bufferCapacityInFrames
+        var prevUnderruns = audioTrack.underrunCount
         var lastMeterUpdateNs = 0L
 
         while (running.get()) {
@@ -361,35 +338,56 @@ class MegaphoneAudioEngine(
             var sumSquares = 0.0
             var peak = 0f
 
+            // Always apply 0ms DC-blocking filter & smooth soft noise gate in Kotlin
             for (i in 0 until readCount) {
                 val rawFloat = shortBuffer[i] / 32768f
-                val processed = AudioDsp.processSample(
-                    sample = rawFloat,
+                val processed = dspChain.processSample(
+                    rawSample = rawFloat,
                     gainLinear = gainLinear,
                     volumeLinear = vol,
-                    isMuted = muted
+                    isMuted = muted,
+                    enableNoiseGate = true
                 )
                 shortBuffer[i] = (processed * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
 
                 val metered = if (muted) 0f else rawFloat * gainLinear
-                val absSample = kotlin.math.abs(metered)
+                val absSample = abs(metered)
                 if (absSample > peak) peak = absSample
                 sumSquares += metered * metered.toDouble()
             }
 
             audioTrack.write(shortBuffer, 0, readCount, AudioTrack.WRITE_BLOCKING)
 
+            val underruns = audioTrack.underrunCount
+            if (underruns > prevUnderruns) {
+                prevUnderruns = underruns
+                if (activeBufferFrames < maxBufferFrames) {
+                    val nextFrames = min(activeBufferFrames + chunkFrames, maxBufferFrames)
+                    val applied = audioTrack.setBufferSizeInFrames(nextFrames)
+                    if (applied > 0) {
+                        activeBufferFrames = applied
+                    }
+                }
+            }
+
             val now = System.nanoTime()
-            if (now - lastMeterUpdateNs >= 33_000_000L) {
+            if (now - lastMeterUpdateNs >= 40_000_000L) {
                 lastMeterUpdateNs = now
-                val rms = kotlin.math.sqrt(sumSquares / readCount).toFloat()
+                val rms = sqrt(sumSquares / readCount).toFloat()
                 val dbfs = AudioDsp.rmsToDbfs(rms)
                 val meter = AudioDsp.dbfsToNormalizedMeter(dbfs)
+                val latencyMs = ((activeBufferFrames.toFloat() / sampleRate) * 1000f)
+                    .roundToInt()
+                    .coerceAtLeast(4)
+                val clipping = !muted && peak >= 0.96f
+                val currentActive = activeBufferFrames
                 MegaphoneStateHolder.update {
                     it.copy(
                         vuLevel = meter,
                         peakDbfs = dbfs,
-                        isClipping = !muted && peak >= 0.96f
+                        isClipping = clipping,
+                        activeBufferFrames = currentActive,
+                        estimatedLatencyMs = latencyMs
                     )
                 }
             }
@@ -399,9 +397,9 @@ class MegaphoneAudioEngine(
     @SuppressLint("MissingPermission")
     private fun createAudioRecord(
         sampleRate: Int,
-        framesPerBurst: Int,
-        encoding: Int
+        chunkFrames: Int
     ): AudioRecord? {
+        val encoding = AudioFormat.ENCODING_PCM_16BIT
         val minBuf = AudioRecord.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_IN_MONO,
@@ -409,13 +407,12 @@ class MegaphoneAudioEngine(
         )
         if (minBuf <= 0) return null
 
-        val bytesPerSample = if (encoding == AudioFormat.ENCODING_PCM_FLOAT) 4 else 2
-        val targetBuf = max(minBuf, framesPerBurst * 2 * bytesPerSample)
-
+        val targetBuf = max(minBuf, chunkFrames * 4 * 2)
+        // VOICE_RECOGNITION bypasses 30-50ms hardware VoIP AEC lookahead unless Feedback Guard is enabled
         val audioSource = if (echoFilterEnabled) {
             MediaRecorder.AudioSource.VOICE_COMMUNICATION
         } else {
-            MediaRecorder.AudioSource.MIC
+            MediaRecorder.AudioSource.VOICE_RECOGNITION
         }
 
         val record = runCatching {
@@ -442,9 +439,10 @@ class MegaphoneAudioEngine(
 
     private fun createAudioTrack(
         sampleRate: Int,
-        framesPerBurst: Int,
-        encoding: Int
+        chunkFrames: Int,
+        useCommUsage: Boolean
     ): AudioTrack? {
+        val encoding = AudioFormat.ENCODING_PCM_16BIT
         val minBuf = AudioTrack.getMinBufferSize(
             sampleRate,
             AudioFormat.CHANNEL_OUT_MONO,
@@ -452,16 +450,14 @@ class MegaphoneAudioEngine(
         )
         if (minBuf <= 0) return null
 
-        val bytesPerSample = if (encoding == AudioFormat.ENCODING_PCM_FLOAT) 4 else 2
-        val targetBuf = max(minBuf, framesPerBurst * 2 * bytesPerSample)
+        val targetBuf = max(minBuf, chunkFrames * 6 * 2)
 
-        val useCommUsage = bluetoothRouteEnabled && lowLatencyScoMode
         val attributes = AudioAttributes.Builder()
             .setUsage(
                 if (useCommUsage) {
                     AudioAttributes.USAGE_VOICE_COMMUNICATION
                 } else {
-                    AudioAttributes.USAGE_MEDIA
+                    AudioAttributes.USAGE_GAME
                 }
             )
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)

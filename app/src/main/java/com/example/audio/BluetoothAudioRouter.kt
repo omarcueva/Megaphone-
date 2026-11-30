@@ -82,6 +82,27 @@ class BluetoothAudioRouter(private val context: Context) {
         }
     }
 
+    fun isLowLatencyCommunicationBtAvailable(): Boolean {
+        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        val hasDirectComm = outputs.any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || isBleAudioOutput(it) }
+        if (hasDirectComm) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            return audioManager.availableCommunicationDevices.any {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || isBleAudioOutput(it)
+            }
+        }
+        return false
+    }
+
+    fun hasBleAudioOutput(): Boolean {
+        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+        if (outputs.any { isBleAudioOutput(it) }) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            return audioManager.availableCommunicationDevices.any { isBleAudioOutput(it) }
+        }
+        return false
+    }
+
     fun refreshDevices(): AudioRouteState {
         val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
         val inputs = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
@@ -91,14 +112,16 @@ class BluetoothAudioRouter(private val context: Context) {
         val bleDevice = outputs.firstOrNull { isBleAudioOutput(it) }
         val wiredDevice = outputs.firstOrNull { isWiredOutput(it) }
         val builtInMic = inputs.any { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
+        val supportsLowLatencyCommBt = isLowLatencyCommunicationBtAvailable()
 
         val btDevices = listOfNotNull(a2dpDevice, bleDevice, scoDevice)
             .mapNotNull { deviceLabel(it) }
             .distinct()
 
+        // Prefer high-bandwidth BLE Audio first, then A2DP (clean), and only SCO when explicitly enabled
         val preferredBt = when {
             lowLatencyScoMode -> bleDevice ?: scoDevice ?: a2dpDevice
-            else -> a2dpDevice ?: bleDevice ?: scoDevice
+            else -> bleDevice ?: a2dpDevice ?: scoDevice
         }
 
         val activeDevice = if (bluetoothRouteEnabled) {
@@ -126,6 +149,7 @@ class BluetoothAudioRouter(private val context: Context) {
             activeOutputName = activeName,
             builtInMicAvailable = builtInMic,
             scoAudioActive = isScoOrCommActive(),
+            supportsLowLatencyCommBt = supportsLowLatencyCommBt,
             bluetoothRouteEnabled = bluetoothRouteEnabled,
             availableBluetoothDevices = btDevices
         )
@@ -151,7 +175,7 @@ class BluetoothAudioRouter(private val context: Context) {
         return if (preferSco) {
             ble ?: sco ?: a2dp ?: outputs.firstOrNull { isWiredOutput(it) }
         } else {
-            a2dp ?: ble ?: sco ?: outputs.firstOrNull { isWiredOutput(it) }
+            ble ?: a2dp ?: sco ?: outputs.firstOrNull { isWiredOutput(it) }
         }
     }
 
@@ -164,7 +188,7 @@ class BluetoothAudioRouter(private val context: Context) {
         bluetoothEnabled: Boolean,
         lowLatencySco: Boolean,
         broadcasting: Boolean
-    ) {
+    ): Boolean {
         this.bluetoothRouteEnabled = bluetoothEnabled
         this.lowLatencyScoMode = lowLatencySco
         this.isBroadcasting = broadcasting
@@ -172,28 +196,39 @@ class BluetoothAudioRouter(private val context: Context) {
         if (!broadcasting) {
             teardownCommunicationRoute()
             refreshDevices()
-            return
+            return false
         }
 
-        if (bluetoothEnabled && lowLatencySco) {
-            activateCommunicationRoute()
+        // Auto-use BLE Audio (clean & low latency) when available;
+        // only enter classic SCO call mode when user explicitly enables lowLatencySco.
+        val usingCommChannel = if (bluetoothEnabled && (hasBleAudioOutput() || lowLatencySco)) {
+            activateCommunicationRoute(allowClassicSco = lowLatencySco)
         } else {
             teardownCommunicationRoute()
+            false
         }
         refreshDevices()
+        return usingCommChannel
     }
 
-    private fun activateCommunicationRoute() {
-        val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        val commDevice = outputs.firstOrNull { isBleAudioOutput(it) }
-            ?: outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+    private fun activateCommunicationRoute(allowClassicSco: Boolean): Boolean {
+        val commDevice = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val avail = audioManager.availableCommunicationDevices
+            avail.firstOrNull { isBleAudioOutput(it) }
+                ?: if (allowClassicSco) avail.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO } else null
+        } else if (allowClassicSco) {
+            val outputs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            outputs.firstOrNull { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+        } else {
+            null
+        }
 
         if (commDevice == null) {
             teardownCommunicationRoute()
-            return
+            return false
         }
 
-        runCatching {
+        return runCatching {
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 audioManager.setCommunicationDevice(commDevice)
@@ -203,6 +238,10 @@ class BluetoothAudioRouter(private val context: Context) {
                 @Suppress("DEPRECATION")
                 audioManager.isBluetoothScoOn = true
             }
+            true
+        }.getOrElse {
+            teardownCommunicationRoute()
+            false
         }
     }
 

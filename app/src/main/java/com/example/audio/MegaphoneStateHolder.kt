@@ -21,6 +21,7 @@ data class AudioRouteState(
     val activeOutputName: String = "Phone Speaker",
     val builtInMicAvailable: Boolean = true,
     val scoAudioActive: Boolean = false,
+    val supportsLowLatencyCommBt: Boolean = false,
     val bluetoothRouteEnabled: Boolean = true,
     val availableBluetoothDevices: List<String> = emptyList()
 )
@@ -35,11 +36,12 @@ data class MegaphoneEngineState(
     val peakDbfs: Float = -54f,
     val isClipping: Boolean = false,
     val sampleRateHz: Int = 48000,
-    val bufferFrames: Int = 256,
-    val estimatedLatencyMs: Int = 11,
+    val bufferFrames: Int = 192,
+    val activeBufferFrames: Int = 384,
+    val estimatedLatencyMs: Int = 8,
     val aecSupported: Boolean = false,
     val nsSupported: Boolean = false,
-    val echoFilterEnabled: Boolean = true,
+    val echoFilterEnabled: Boolean = false,
     val lowLatencyScoMode: Boolean = false,
     val routeState: AudioRouteState = AudioRouteState(),
     val errorMessage: String? = null

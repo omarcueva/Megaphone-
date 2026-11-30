@@ -20,7 +20,7 @@ data class MegaphoneUserSettings(
     val isDarkMode: Boolean = true,
     val bluetoothRouteEnabled: Boolean = true,
     val lowLatencyScoMode: Boolean = false,
-    val echoFilterEnabled: Boolean = true
+    val echoFilterEnabled: Boolean = false
 )
 
 class MegaphonePreferences(private val context: Context) {
@@ -30,8 +30,8 @@ class MegaphonePreferences(private val context: Context) {
         val INPUT_GAIN_DB = floatPreferencesKey("input_gain_db")
         val IS_DARK_MODE = booleanPreferencesKey("is_dark_mode")
         val BLUETOOTH_ROUTE_ENABLED = booleanPreferencesKey("bluetooth_route_enabled")
-        val LOW_LATENCY_SCO_MODE = booleanPreferencesKey("low_latency_sco_mode")
-        val ECHO_FILTER_ENABLED = booleanPreferencesKey("echo_filter_enabled")
+        val LOW_LATENCY_SCO_V4 = booleanPreferencesKey("low_latency_sco_v4")
+        val ECHO_FILTER_V4 = booleanPreferencesKey("echo_filter_v4")
     }
 
     val settingsFlow: Flow<MegaphoneUserSettings> = context.megaphoneDataStore.data.map { prefs ->
@@ -40,8 +40,8 @@ class MegaphonePreferences(private val context: Context) {
             inputGainDb = (prefs[Keys.INPUT_GAIN_DB] ?: 6.0f).coerceIn(0f, 18f),
             isDarkMode = prefs[Keys.IS_DARK_MODE] ?: true,
             bluetoothRouteEnabled = prefs[Keys.BLUETOOTH_ROUTE_ENABLED] ?: true,
-            lowLatencyScoMode = prefs[Keys.LOW_LATENCY_SCO_MODE] ?: false,
-            echoFilterEnabled = prefs[Keys.ECHO_FILTER_ENABLED] ?: true
+            lowLatencyScoMode = prefs[Keys.LOW_LATENCY_SCO_V4] ?: false,
+            echoFilterEnabled = prefs[Keys.ECHO_FILTER_V4] ?: false
         )
     }
 
@@ -62,10 +62,10 @@ class MegaphonePreferences(private val context: Context) {
     }
 
     suspend fun setLowLatencyScoMode(enabled: Boolean) {
-        context.megaphoneDataStore.edit { it[Keys.LOW_LATENCY_SCO_MODE] = enabled }
+        context.megaphoneDataStore.edit { it[Keys.LOW_LATENCY_SCO_V4] = enabled }
     }
 
     suspend fun setEchoFilterEnabled(enabled: Boolean) {
-        context.megaphoneDataStore.edit { it[Keys.ECHO_FILTER_ENABLED] = enabled }
+        context.megaphoneDataStore.edit { it[Keys.ECHO_FILTER_V4] = enabled }
     }
 }

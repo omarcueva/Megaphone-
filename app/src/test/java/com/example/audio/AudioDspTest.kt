@@ -54,4 +54,20 @@ class AudioDspTest {
         assertEquals(0f, AudioDsp.dbfsToNormalizedMeter(-54f), 0.01f)
         assertEquals(1f, AudioDsp.dbfsToNormalizedMeter(0f), 0.01f)
     }
+
+    @Test
+    fun `dsp chain attenuates constant DC offset hum`() {
+        val chain = MicrophoneDspChain(sampleRateHz = 48000)
+        var lastOut = 1f
+        repeat(4000) {
+            lastOut = chain.processSample(
+                rawSample = 0.2f, // Constant DC offset
+                gainLinear = 1.0f,
+                volumeLinear = 1.0f,
+                isMuted = false,
+                enableNoiseGate = false
+            )
+        }
+        assertTrue("Expected DC offset to decay near 0, got $lastOut", kotlin.math.abs(lastOut) < 0.01f)
+    }
 }

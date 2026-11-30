@@ -30,10 +30,11 @@
     <string name="gain_preset_high">+12 dB</string>
     <string name="gain_preset_mega">+18 dB</string>
 
-    <string name="mode_low_latency_sco">Low-Latency Voice Route (SCO/LE)</string>
-    <string name="mode_low_latency_sco_desc">Uses HFP/LE call channel for lower delay on supported speakers; turn off for standard A2DP music speakers</string>
-    <string name="mode_echo_guard">Feedback &amp; Noise Guard</string>
-    <string name="mode_echo_guard_desc">Applies acoustic echo cancellation and noise suppression to reduce speaker squeal</string>
+    <string name="mode_low_latency_sco">Bluetooth Call Mode (SCO)</string>
+    <string name="mode_low_latency_sco_desc">Forces narrowband HFP/SCO call audio for lowest Bluetooth delay when supported by your speaker</string>
+    <string name="mode_echo_guard">Hardware Echo Canceler (AEC)</string>
+    <string name="mode_echo_guard_desc">Reduces speaker squeal if mic is near speaker (adds ~30 ms delay; leave off for fastest response)</string>
+    <string name="a2dp_hardware_latency_note">Standard A2DP speakers buffer ~150–250 ms in speaker hardware. Use an AUX cable or BLE Audio speaker for instant sound.</string>
 
     <string name="background_active_badge">Background Audio Active</string>
     <string name="background_ready_badge">Background Ready</string>
