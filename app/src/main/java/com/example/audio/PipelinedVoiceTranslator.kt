@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.util.Log
+import com.example.AppCheckDiagnostics
 import com.example.R
 import com.google.firebase.Firebase
 import com.google.firebase.ai.GenerativeModel
@@ -339,7 +340,7 @@ class PipelinedVoiceTranslator(
                 ?: context.getString(R.string.translation_error_generic)
             if (!isTransientAiFailure(e)) {
                 val hint = if (msg.contains("app check", ignoreCase = true)) {
-                    "$msg Ensure firebase_applet_config.xml (RECAPTCHA_SITE_KEY) is included in this build or register this device's debug token in Firebase App Check."
+                    AppCheckDiagnostics.buildActionableError(context, msg)
                 } else {
                     msg
                 }

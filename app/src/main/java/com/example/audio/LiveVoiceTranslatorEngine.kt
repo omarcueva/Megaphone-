@@ -11,6 +11,7 @@ import android.media.audiofx.AcousticEchoCanceler
 import android.media.audiofx.NoiseSuppressor
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.example.AppCheckDiagnostics
 import com.example.R
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
@@ -698,20 +699,29 @@ class LiveVoiceTranslatorEngine(
             "504" in msg
     }
 
-    private fun formatActionableError(e: Exception): String {
+    private suspend fun formatActionableError(e: Exception): String {
         val raw = e.localizedMessage?.takeIf { it.isNotBlank() }
             ?: context.getString(R.string.translation_error_generic)
         return if (raw.contains("app check", ignoreCase = true)) {
-            "$raw Ensure firebase_applet_config.xml (RECAPTCHA_SITE_KEY) is included in this build or register this device's debug token in Firebase App Check."
+            AppCheckDiagnostics.buildActionableError(context, raw)
         } else {
             raw
         }
     }
 
     private fun surfaceFatalError(message: String) {
+        val snackbarSummary = message
+            .substringBefore(" [")
+            .substringBefore(". ")
+            .trim()
+            .let { if (it.length > 96) it.take(95).trimEnd() + "…" else it }
+            .ifBlank { context.getString(R.string.translation_error_generic) }
+
         MegaphoneStateHolder.update {
             it.copy(
-                errorMessage = message,
+                errorMessage = snackbarSummary,
+                vuLevel = 0f,
+                peakDbfs = -54f,
                 translationState = it.translationState.copy(
                     phase = TranslationPhase.ERROR,
                     errorMessage = message,

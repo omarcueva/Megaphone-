@@ -2,6 +2,7 @@ package com.example.audio
 
 import android.content.Context
 import android.util.Log
+import com.example.AppCheckDiagnostics
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
@@ -115,10 +116,8 @@ class GeminiVoiceTranslator(
         } catch (e: Exception) {
             val msg = e.localizedMessage.orEmpty()
             if (msg.contains("app check", ignoreCase = true)) {
-                throw IllegalStateException(
-                    "$msg Ensure firebase_applet_config.xml (RECAPTCHA_SITE_KEY) is included in this build or register this device's debug token in Firebase App Check.",
-                    e
-                )
+                val detail = context?.let { AppCheckDiagnostics.buildActionableError(it, msg) } ?: msg
+                throw IllegalStateException(detail, e)
             }
             throw e
         }

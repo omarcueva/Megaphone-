@@ -57,14 +57,17 @@ jobs:
             exit 1
           fi
           if [ -n "$RECAPTCHA_SITE_KEY" ]; then
+            CLEAN_SITE_KEY="$(printf '%s' "$RECAPTCHA_SITE_KEY" | tr -d '[:space:]"'\''')"
             cat > app/src/main/res/values/firebase_applet_config.xml <<EOF
           <?xml version="1.0" encoding="utf-8" standalone="no"?>
           <resources>
-              <string name="recaptcha_site_key" translatable="false">${RECAPTCHA_SITE_KEY}</string>
+              <string name="recaptcha_site_key" translatable="false">${CLEAN_SITE_KEY}</string>
           </resources>
           EOF
-          elif [ ! -f app/src/main/res/values/firebase_applet_config.xml ]; then
-            echo "::warning::app/src/main/res/values/firebase_applet_config.xml is missing. Add RECAPTCHA_SITE_KEY as a GitHub Actions secret so sideloaded debug APKs pass Firebase App Check attestation."
+          fi
+          if [ ! -f app/src/main/res/values/firebase_applet_config.xml ] || grep -q "recaptcha-site-key-pending-publish" app/src/main/res/values/firebase_applet_config.xml; then
+            echo "::error::Missing or placeholder app/src/main/res/values/firebase_applet_config.xml. Add RECAPTCHA_SITE_KEY as a GitHub Actions secret so sideloaded debug APKs pass Firebase App Check attestation."
+            exit 1
           fi
 
       - name: Set up Gradle
