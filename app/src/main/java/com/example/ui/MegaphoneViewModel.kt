@@ -7,8 +7,11 @@ import android.os.Build
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.audio.AppMode
 import com.example.audio.BluetoothAudioRouter
+import com.example.audio.BluetoothPeerManager
 import com.example.audio.MegaphoneEngineState
+import com.example.audio.MegaphoneReceiverService
 import com.example.audio.MegaphoneService
 import com.example.audio.MegaphoneStateHolder
 import com.example.data.MegaphonePreferences
@@ -21,9 +24,11 @@ import kotlinx.coroutines.launch
 
 data class MegaphoneUiState(
     val engine: MegaphoneEngineState = MegaphoneEngineState(),
+    val appMode: AppMode = AppMode.BROADCAST,
     val isDarkMode: Boolean = true,
     val hasMicPermission: Boolean = false,
     val hasBluetoothPermission: Boolean = true,
+    val hasBluetoothScanPermission: Boolean = true,
     val hasNotificationPermission: Boolean = true
 )
 
@@ -34,12 +39,20 @@ class MegaphoneViewModel(application: Application) : AndroidViewModel(applicatio
     private val previewRouter = BluetoothAudioRouter(appContext)
 
     private val permissionState = MutableStateFlow(readPermissions())
+    private val appModeState = MutableStateFlow(
+        if (MegaphoneStateHolder.state.value.receiverState.isListening) {
+            AppMode.RECEIVE
+        } else {
+            AppMode.BROADCAST
+        }
+    )
 
     val uiState: StateFlow<MegaphoneUiState> = combine(
         MegaphoneStateHolder.state,
         preferences.settingsFlow,
-        permissionState
-    ) { engine, settings, perms ->
+        permissionState,
+        appModeState
+    ) { engine, settings, perms, mode ->
         val syncedEngine = if (engine.isBroadcasting) {
             engine
         } else {
@@ -48,6 +61,10 @@ class MegaphoneViewModel(application: Application) : AndroidViewModel(applicatio
                 inputGainDb = settings.inputGainDb,
                 lowLatencyScoMode = settings.lowLatencyScoMode,
                 echoFilterEnabled = settings.echoFilterEnabled,
+                playOnLocalOutput = settings.playOnLocalOutput,
+                receiverState = engine.receiverState.copy(
+                    volume = settings.receiverVolume
+                ),
                 routeState = engine.routeState.copy(
                     bluetoothRouteEnabled = settings.bluetoothRouteEnabled
                 )
@@ -55,9 +72,11 @@ class MegaphoneViewModel(application: Application) : AndroidViewModel(applicatio
         }
         MegaphoneUiState(
             engine = syncedEngine,
+            appMode = mode,
             isDarkMode = settings.isDarkMode,
             hasMicPermission = perms.micGranted,
-            hasBluetoothPermission = perms.btGranted,
+            hasBluetoothPermission = perms.btConnectGranted,
+            hasBluetoothScanPermission = perms.btScanGranted,
             hasNotificationPermission = perms.notifGranted
         )
     }.stateIn(
@@ -67,6 +86,7 @@ class MegaphoneViewModel(application: Application) : AndroidViewModel(applicatio
     )
 
     init {
+        BluetoothPeerManager.initialize(appContext)
         previewRouter.startMonitoring()
         viewModelScope.launch {
             preferences.settingsFlow.collect { settings ->
@@ -82,6 +102,19 @@ class MegaphoneViewModel(application: Application) : AndroidViewModel(applicatio
     fun refreshPermissionsAndDevices() {
         permissionState.value = readPermissions()
         previewRouter.refreshDevices()
+        BluetoothPeerManager.refreshPeers()
+    }
+
+    fun selectMode(mode: AppMode) {
+        if (appModeState.value == mode) return
+        val engine = MegaphoneStateHolder.state.value
+        if (mode == AppMode.RECEIVE && engine.isBroadcasting) {
+            MegaphoneService.stop(appContext)
+        } else if (mode == AppMode.BROADCAST && engine.receiverState.isListening) {
+            MegaphoneReceiverService.stop(appContext)
+        }
+        appModeState.value = mode
+        refreshPermissionsAndDevices()
     }
 
     fun toggleBroadcast() {
@@ -91,6 +124,9 @@ class MegaphoneViewModel(application: Application) : AndroidViewModel(applicatio
         if (current.engine.isBroadcasting) {
             MegaphoneService.stop(appContext)
         } else {
+            if (current.engine.receiverState.isListening) {
+                MegaphoneReceiverService.stop(appContext)
+            }
             MegaphoneService.start(appContext)
         }
     }
@@ -130,6 +166,13 @@ class MegaphoneViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    fun setPlayOnLocalOutput(enabled: Boolean) {
+        MegaphoneStateHolder.update { it.copy(playOnLocalOutput = enabled) }
+        viewModelScope.launch {
+            preferences.setPlayOnLocalOutput(enabled)
+        }
+    }
+
     fun setLowLatencyScoMode(enabled: Boolean) {
         MegaphoneStateHolder.update { it.copy(lowLatencyScoMode = enabled) }
         viewModelScope.launch {
@@ -141,6 +184,52 @@ class MegaphoneViewModel(application: Application) : AndroidViewModel(applicatio
         MegaphoneStateHolder.update { it.copy(echoFilterEnabled = enabled) }
         viewModelScope.launch {
             preferences.setEchoFilterEnabled(enabled)
+        }
+    }
+
+    fun startPeerScan() {
+        BluetoothPeerManager.startDiscovery()
+    }
+
+    fun connectPeer(address: String) {
+        BluetoothPeerManager.connectToPeer(address)
+    }
+
+    fun disconnectPeer(address: String) {
+        BluetoothPeerManager.disconnectPeer(address)
+    }
+
+    fun toggleReceiverListening() {
+        val current = uiState.value
+        if (current.engine.receiverState.isListening) {
+            MegaphoneReceiverService.stop(appContext)
+        } else {
+            if (current.engine.isBroadcasting) {
+                MegaphoneService.stop(appContext)
+            }
+            MegaphoneReceiverService.start(appContext)
+        }
+    }
+
+    fun toggleReceiverMute() {
+        val current = uiState.value.engine.receiverState
+        val nextMuted = !current.isLocalMuted
+        if (current.isListening) {
+            MegaphoneReceiverService.setMuted(appContext, nextMuted)
+        } else {
+            MegaphoneStateHolder.update {
+                it.copy(receiverState = it.receiverState.copy(isLocalMuted = nextMuted))
+            }
+        }
+    }
+
+    fun setReceiverVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        MegaphoneStateHolder.update {
+            it.copy(receiverState = it.receiverState.copy(volume = clamped))
+        }
+        viewModelScope.launch {
+            preferences.setReceiverVolume(clamped)
         }
     }
 
@@ -161,10 +250,19 @@ class MegaphoneViewModel(application: Application) : AndroidViewModel(applicatio
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
 
-        val bt = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+        val btConnect = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             ContextCompat.checkSelfPermission(
                 appContext,
                 Manifest.permission.BLUETOOTH_CONNECT
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+
+        val btScan = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            ContextCompat.checkSelfPermission(
+                appContext,
+                Manifest.permission.BLUETOOTH_SCAN
             ) == PackageManager.PERMISSION_GRANTED
         } else {
             true
@@ -179,17 +277,19 @@ class MegaphoneViewModel(application: Application) : AndroidViewModel(applicatio
             true
         }
 
-        return PermissionSnapshot(mic, bt, notif)
+        return PermissionSnapshot(mic, btConnect, btScan, notif)
     }
 
     override fun onCleared() {
+        BluetoothPeerManager.stopDiscovery()
         previewRouter.stopMonitoring()
         super.onCleared()
     }
 
     private data class PermissionSnapshot(
         val micGranted: Boolean,
-        val btGranted: Boolean,
+        val btConnectGranted: Boolean,
+        val btScanGranted: Boolean,
         val notifGranted: Boolean
     )
 }

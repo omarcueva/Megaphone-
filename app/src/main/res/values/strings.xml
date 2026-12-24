@@ -1,13 +1,23 @@
 <resources>
-    <string name="app_name">Megaphone</string>
+    <string name="app_name">Lingote</string>
     <string name="status_standby">STANDBY</string>
     <string name="status_live">ON AIR</string>
     <string name="status_muted">MUTED</string>
     <string name="status_connecting">ROUTING…</string>
+    <string name="status_receiving">RECEIVING</string>
+    <string name="status_waiting_host">LISTENING</string>
+
+    <string name="mode_tab_broadcast">Mic</string>
+    <string name="mode_tab_receive">Speaker</string>
 
     <string name="tap_to_speak">TAP TO SPEAK</string>
     <string name="broadcasting_live">BROADCASTING</string>
     <string name="mic_is_muted">MIC MUTED</string>
+
+    <string name="tap_to_listen">TAP TO LISTEN</string>
+    <string name="waiting_for_mic">WAITING</string>
+    <string name="receiving_live">LIVE AUDIO</string>
+    <string name="speaker_is_muted">MUTED</string>
 
     <string name="bluetooth_route_title">Bluetooth Speaker</string>
     <string name="bluetooth_connected_fmt">Connected: %1$s</string>
@@ -16,6 +26,33 @@
     <string name="bluetooth_permission_needed">Bluetooth permission needed to inspect devices</string>
     <string name="bluetooth_open_settings">Pair Speaker</string>
     <string name="bluetooth_connection_toggle_desc">Toggle Bluetooth speaker routing</string>
+
+    <string name="peer_section_title">App Devices (Android)</string>
+    <string name="peer_section_subtitle_none">Connect other phones running Lingote in Speaker mode</string>
+    <string name="peer_section_subtitle_connected_fmt">%1$d device(s) receiving live audio</string>
+    <string name="peer_scan_button">Scan</string>
+    <string name="peer_scanning">Scanning…</string>
+    <string name="peer_connect">Connect</string>
+    <string name="peer_connecting">Linking…</string>
+    <string name="peer_disconnect">Disconnect</string>
+    <string name="peer_connected">Connected</string>
+    <string name="peer_paired_label">Paired</string>
+    <string name="peer_nearby_label">Nearby</string>
+    <string name="peer_empty_list">No paired or nearby Android devices found. Pair phones in Bluetooth Settings or tap Scan.</string>
+    <string name="peer_bt_off">Turn on Bluetooth to connect to other Lingote devices.</string>
+    <string name="peer_local_output_label">Also play on this phone / BT speaker</string>
+
+    <string name="receiver_title">Bluetooth Receiver Mode</string>
+    <string name="receiver_subtitle_idle">Turn this device into a wireless speaker for another phone running Lingote.</string>
+    <string name="receiver_subtitle_listening">Ready for incoming connection from a Lingote broadcaster.</string>
+    <string name="receiver_subtitle_connected_fmt">Playing live audio from %1$s</string>
+    <string name="receiver_make_discoverable">Make Discoverable</string>
+    <string name="receiver_volume_label">Receiver Volume</string>
+    <string name="receiver_mute_button">Mute Speaker</string>
+    <string name="receiver_unmute_button">Unmute Speaker</string>
+    <string name="receiver_bt_required">Bluetooth must be turned on to receive audio from another Lingote device.</string>
+    <string name="receiver_perm_required">Bluetooth permission is needed so another phone running Lingote can connect.</string>
+    <string name="receiver_open_bt_settings">Bluetooth Settings</string>
 
     <string name="output_route_speaker">Phone Speaker (Wired / Built-in)</string>
     <string name="output_route_wired">Wired Headset / Line Out</string>
@@ -40,22 +77,32 @@
     <string name="background_ready_badge">Background Ready</string>
 
     <string name="permission_mic_title">Microphone Access Required</string>
-    <string name="permission_mic_body">Megaphone needs access to your phone microphone to stream your voice to your Bluetooth speaker in real time.</string>
+    <string name="permission_mic_body">Lingote needs access to your phone microphone to stream your voice to your Bluetooth speaker or connected Lingote devices.</string>
     <string name="permission_grant_button">Allow Microphone</string>
 
-    <string name="notification_channel_name">Megaphone Live Broadcast</string>
+    <string name="notification_channel_name">Lingote Live Broadcast</string>
     <string name="notification_channel_desc">Keeps microphone-to-speaker audio streaming active in the background</string>
-    <string name="notification_title_live">Megaphone Live</string>
-    <string name="notification_title_muted">Megaphone Muted</string>
+    <string name="notification_title_live">Lingote Live</string>
+    <string name="notification_title_muted">Lingote Muted</string>
     <string name="notification_text_route_fmt">Routing phone mic to %1$s</string>
     <string name="notification_action_mute">Mute</string>
     <string name="notification_action_unmute">Unmute</string>
     <string name="notification_action_stop">Stop</string>
 
+    <string name="receiver_notif_channel_name">Lingote Speaker Receiver</string>
+    <string name="receiver_notif_channel_desc">Plays incoming live audio from another Lingote device in the background</string>
+    <string name="receiver_notif_title_listening">Lingote Speaker Ready</string>
+    <string name="receiver_notif_title_live">Playing from %1$s</string>
+    <string name="receiver_notif_text_listening">Waiting for a Lingote broadcaster to connect</string>
+    <string name="receiver_notif_text_live">Receiving live Bluetooth audio</string>
+    <string name="receiver_notif_text_muted">Speaker output is muted</string>
+
     <string name="diagnostics_title">Audio Engine &amp; Setup</string>
     <string name="cd_toggle_theme">Toggle dark or light theme</string>
     <string name="cd_audio_settings">Open audio engine settings</string>
     <string name="cd_master_power">Toggle live megaphone microphone</string>
+    <string name="cd_receiver_power">Toggle receiver listening mode</string>
     <string name="cd_mute_mic">Toggle microphone mute</string>
     <string name="cd_bluetooth_icon">Bluetooth speaker status</string>
+    <string name="cd_app_device_icon">Android Lingote device</string>
 </resources>

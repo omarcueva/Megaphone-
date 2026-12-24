@@ -43,13 +43,21 @@ class MainActivity : ComponentActivity() {
             MegaphoneTheme(darkTheme = uiState.isDarkMode) {
                 MegaphoneScreen(
                     uiState = uiState,
+                    onSelectMode = viewModel::selectMode,
                     onToggleBroadcast = viewModel::toggleBroadcast,
                     onToggleMute = viewModel::toggleMute,
                     onVolumeChange = viewModel::setOutputVolume,
                     onGainDbChange = viewModel::setInputGainDb,
                     onToggleBluetoothRoute = viewModel::setBluetoothRouteEnabled,
+                    onTogglePlayLocalOutput = viewModel::setPlayOnLocalOutput,
                     onToggleLowLatencySco = viewModel::setLowLatencyScoMode,
                     onToggleEchoFilter = viewModel::setEchoFilterEnabled,
+                    onScanPeers = viewModel::startPeerScan,
+                    onConnectPeer = viewModel::connectPeer,
+                    onDisconnectPeer = viewModel::disconnectPeer,
+                    onToggleReceiverListening = viewModel::toggleReceiverListening,
+                    onToggleReceiverMute = viewModel::toggleReceiverMute,
+                    onReceiverVolumeChange = viewModel::setReceiverVolume,
                     onToggleDarkMode = viewModel::toggleDarkMode,
                     onPermissionsUpdated = viewModel::refreshPermissionsAndDevices,
                     onDismissError = viewModel::dismissError

@@ -1,4 +1,4 @@
-name: Build Megaphone APK
+name: Build Lingote APK
 
 on:
   push:
@@ -30,6 +30,12 @@ jobs:
           distribution: temurin
           java-version: '21'
 
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+
       - name: Prepare debug keystore
         run: |
           if [ -f debug.keystore.base64 ]; then
@@ -47,21 +53,21 @@ jobs:
           gradle-version: '9.3.1'
 
       - name: Build Debug APK
-        run: gradle assembleDebug
+        run: gradle assembleDebug --no-daemon
 
       - name: Stage APK for download
-        run: cp app/build/outputs/apk/debug/app-debug.apk Megaphone-debug.apk
+        run: cp app/build/outputs/apk/debug/app-debug.apk Lingote-debug.apk
 
-      - name: Upload Megaphone APK artifact
+      - name: Upload Lingote APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Megaphone-APK
-          path: Megaphone-debug.apk
+          name: Lingote-APK
+          path: Lingote-debug.apk
           if-no-files-found: error
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || inputs.create_release == true
         uses: softprops/action-gh-release@v2
         with:
-          files: Megaphone-debug.apk
+          files: Lingote-debug.apk
           generate_release_notes: true

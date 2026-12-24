@@ -49,9 +49,13 @@ class MegaphoneAudioEngine(
     @Volatile
     private var echoFilterEnabled: Boolean = false
 
+    @Volatile
+    private var playOnLocalOutput: Boolean = true
+
     fun isRunning(): Boolean = running.get()
 
     fun updateMixControls(volume: Float, gainDb: Float, muted: Boolean) {
+        val muteChanged = isMuted != muted
         outputVolume = volume.coerceIn(0f, 1f)
         inputGainDb = gainDb.coerceIn(0f, 18f)
         isMuted = muted
@@ -62,6 +66,14 @@ class MegaphoneAudioEngine(
                 isMuted = isMuted
             )
         }
+        if (muteChanged && running.get()) {
+            BluetoothPeerManager.broadcastMuteState(muted)
+        }
+    }
+
+    fun updatePlayOnLocalOutput(enabled: Boolean) {
+        playOnLocalOutput = enabled
+        MegaphoneStateHolder.update { it.copy(playOnLocalOutput = enabled) }
     }
 
     fun updateRoutingOptions(
@@ -102,7 +114,7 @@ class MegaphoneAudioEngine(
             MegaphoneStateHolder.update {
                 it.copy(
                     isBroadcasting = false,
-                    errorMessage = "Microphone permission is required to start Megaphone."
+                    errorMessage = "Microphone permission is required to start Lingote."
                 )
             }
             return false
@@ -212,7 +224,6 @@ class MegaphoneAudioEngine(
 
             // Tune AudioTrack playout buffer down to minimal glitch-free burst count:
             // 2 bursts on wired/BLE (~8ms), 3 bursts on A2DP (~12ms), 4 bursts on SCO (~16ms).
-            // Adaptive underrun guard will step up by 1 burst automatically if a specific device needs it.
             val capacityFrames = audioTrack.bufferCapacityInFrames
             val burstMultiplier = when {
                 usingClassicSco -> 4
@@ -310,9 +321,16 @@ class MegaphoneAudioEngine(
         sampleRate: Int,
         initialBufferFrames: Int
     ) {
-        val shortBuffer = ShortArray(chunkFrames)
+        val localBuffer = ShortArray(chunkFrames)
+        val peerSourceBuffer = ShortArray(chunkFrames)
+        val downsampledScratch = ShortArray(chunkFrames)
+        val peerPacketFrames = 320 // 20 ms @ 16 kHz mono PCM16 (640 bytes payload)
+        val peerAccumBuffer = ShortArray(peerPacketFrames)
+        var peerAccumCount = 0
+
         val drainBuffer = ShortArray(chunkFrames)
         val dspChain = MicrophoneDspChain(sampleRate)
+        val downsampler = PcmDownsampler(sampleRate, MegaphonePeerProtocol.STREAM_SAMPLE_RATE_HZ)
 
         // Flush startup warmup frames once BEFORE streaming begins
         var startupFlushLoops = 0
@@ -328,27 +346,37 @@ class MegaphoneAudioEngine(
         var lastMeterUpdateNs = 0L
 
         while (running.get()) {
-            val readCount = audioRecord.read(shortBuffer, 0, shortBuffer.size, AudioRecord.READ_BLOCKING)
+            val readCount = audioRecord.read(localBuffer, 0, localBuffer.size, AudioRecord.READ_BLOCKING)
             if (readCount <= 0) continue
 
             val gainLinear = AudioDsp.dbToLinearGain(inputGainDb)
             val vol = outputVolume
             val muted = isMuted
+            val playLocal = playOnLocalOutput
+            val hasPeers = BluetoothPeerManager.hasConnectedPeers()
 
             var sumSquares = 0.0
             var peak = 0f
 
-            // Always apply 0ms DC-blocking filter & smooth soft noise gate in Kotlin
+            // Apply 0ms DC-blocking filter, smooth soft noise gate, gain, and soft-clipping
             for (i in 0 until readCount) {
-                val rawFloat = shortBuffer[i] / 32768f
-                val processed = dspChain.processSample(
+                val rawFloat = localBuffer[i] / 32768f
+
+                // Pre-volume conditioned signal for remote Android receivers (each receiver controls its own speaker volume)
+                val peerSample = dspChain.processSample(
                     rawSample = rawFloat,
                     gainLinear = gainLinear,
-                    volumeLinear = vol,
+                    volumeLinear = 1.0f,
                     isMuted = muted,
                     enableNoiseGate = true
                 )
-                shortBuffer[i] = (processed * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+                if (hasPeers) {
+                    peerSourceBuffer[i] = (peerSample * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
+                }
+
+                // Local phone / Bluetooth speaker output honors the broadcaster's volume slider and local output toggle
+                val localSample = if (playLocal) peerSample * vol else 0f
+                localBuffer[i] = (localSample * 32767f).roundToInt().coerceIn(-32768, 32767).toShort()
 
                 val metered = if (muted) 0f else rawFloat * gainLinear
                 val absSample = abs(metered)
@@ -356,7 +384,31 @@ class MegaphoneAudioEngine(
                 sumSquares += metered * metered.toDouble()
             }
 
-            audioTrack.write(shortBuffer, 0, readCount, AudioTrack.WRITE_BLOCKING)
+            // Fan out 20ms chunks of 16 kHz mono PCM16 to any connected Megaphone Android receivers
+            if (hasPeers) {
+                val dsCount = downsampler.process(peerSourceBuffer, readCount, downsampledScratch)
+                var dsOffset = 0
+                while (dsOffset < dsCount) {
+                    val space = peerPacketFrames - peerAccumCount
+                    val toCopy = min(space, dsCount - dsOffset)
+                    System.arraycopy(downsampledScratch, dsOffset, peerAccumBuffer, peerAccumCount, toCopy)
+                    peerAccumCount += toCopy
+                    dsOffset += toCopy
+                    if (peerAccumCount >= peerPacketFrames) {
+                        BluetoothPeerManager.broadcastAudioFrame(
+                            samples16k = peerAccumBuffer,
+                            sampleCount = peerAccumCount,
+                            isMuted = muted
+                        )
+                        peerAccumCount = 0
+                    }
+                }
+            } else {
+                peerAccumCount = 0
+                downsampler.reset()
+            }
+
+            audioTrack.write(localBuffer, 0, readCount, AudioTrack.WRITE_BLOCKING)
 
             val underruns = audioTrack.underrunCount
             if (underruns > prevUnderruns) {

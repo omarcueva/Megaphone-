@@ -40,6 +40,7 @@ class MegaphoneService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        BluetoothPeerManager.initialize(applicationContext)
         router = BluetoothAudioRouter(applicationContext)
         router.startMonitoring()
         audioEngine = MegaphoneAudioEngine(applicationContext, router)
@@ -53,6 +54,7 @@ class MegaphoneService : Service() {
                     gainDb = settings.inputGainDb,
                     muted = currentMute
                 )
+                audioEngine.updatePlayOnLocalOutput(settings.playOnLocalOutput)
                 audioEngine.updateRoutingOptions(
                     bluetoothEnabled = settings.bluetoothRouteEnabled,
                     lowLatencySco = settings.lowLatencyScoMode,
@@ -63,10 +65,18 @@ class MegaphoneService : Service() {
 
         serviceScope.launch {
             MegaphoneStateHolder.state
-                .map { Triple(it.isBroadcasting, it.isMuted, it.routeState.activeOutputName) }
+                .map {
+                    listOf(
+                        it.isBroadcasting,
+                        it.isMuted,
+                        it.routeState.activeOutputName,
+                        it.connectedPeerCount,
+                        it.playOnLocalOutput
+                    )
+                }
                 .distinctUntilChanged()
-                .collectLatest { (broadcasting, _, _) ->
-                    if (broadcasting) {
+                .collectLatest {
+                    if (MegaphoneStateHolder.state.value.isBroadcasting) {
                         updateNotification()
                     }
                 }
@@ -227,10 +237,14 @@ class MegaphoneService : Service() {
         } else {
             getString(R.string.notification_title_live)
         }
-        val routeText = getString(
-            R.string.notification_text_route_fmt,
-            state.routeState.activeOutputName
-        )
+        val destinationSummary = when {
+            state.connectedPeerCount > 0 && state.playOnLocalOutput ->
+                "${state.routeState.activeOutputName} + ${state.connectedPeerCount} app device(s)"
+            state.connectedPeerCount > 0 ->
+                "${state.connectedPeerCount} Lingote app device(s)"
+            else -> state.routeState.activeOutputName
+        }
+        val routeText = getString(R.string.notification_text_route_fmt, destinationSummary)
         val muteActionTitle = if (state.isMuted) {
             getString(R.string.notification_action_unmute)
         } else {

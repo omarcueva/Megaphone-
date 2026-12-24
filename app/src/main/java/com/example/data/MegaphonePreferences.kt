@@ -20,7 +20,9 @@ data class MegaphoneUserSettings(
     val isDarkMode: Boolean = true,
     val bluetoothRouteEnabled: Boolean = true,
     val lowLatencyScoMode: Boolean = false,
-    val echoFilterEnabled: Boolean = false
+    val echoFilterEnabled: Boolean = false,
+    val playOnLocalOutput: Boolean = true,
+    val receiverVolume: Float = 0.90f
 )
 
 class MegaphonePreferences(private val context: Context) {
@@ -32,6 +34,8 @@ class MegaphonePreferences(private val context: Context) {
         val BLUETOOTH_ROUTE_ENABLED = booleanPreferencesKey("bluetooth_route_enabled")
         val LOW_LATENCY_SCO_V4 = booleanPreferencesKey("low_latency_sco_v4")
         val ECHO_FILTER_V4 = booleanPreferencesKey("echo_filter_v4")
+        val PLAY_ON_LOCAL_OUTPUT = booleanPreferencesKey("play_on_local_output")
+        val RECEIVER_VOLUME = floatPreferencesKey("receiver_volume")
     }
 
     val settingsFlow: Flow<MegaphoneUserSettings> = context.megaphoneDataStore.data.map { prefs ->
@@ -41,7 +45,9 @@ class MegaphonePreferences(private val context: Context) {
             isDarkMode = prefs[Keys.IS_DARK_MODE] ?: true,
             bluetoothRouteEnabled = prefs[Keys.BLUETOOTH_ROUTE_ENABLED] ?: true,
             lowLatencyScoMode = prefs[Keys.LOW_LATENCY_SCO_V4] ?: false,
-            echoFilterEnabled = prefs[Keys.ECHO_FILTER_V4] ?: false
+            echoFilterEnabled = prefs[Keys.ECHO_FILTER_V4] ?: false,
+            playOnLocalOutput = prefs[Keys.PLAY_ON_LOCAL_OUTPUT] ?: true,
+            receiverVolume = (prefs[Keys.RECEIVER_VOLUME] ?: 0.90f).coerceIn(0f, 1f)
         )
     }
 
@@ -67,5 +73,13 @@ class MegaphonePreferences(private val context: Context) {
 
     suspend fun setEchoFilterEnabled(enabled: Boolean) {
         context.megaphoneDataStore.edit { it[Keys.ECHO_FILTER_V4] = enabled }
+    }
+
+    suspend fun setPlayOnLocalOutput(enabled: Boolean) {
+        context.megaphoneDataStore.edit { it[Keys.PLAY_ON_LOCAL_OUTPUT] = enabled }
+    }
+
+    suspend fun setReceiverVolume(volume: Float) {
+        context.megaphoneDataStore.edit { it[Keys.RECEIVER_VOLUME] = volume.coerceIn(0f, 1f) }
     }
 }

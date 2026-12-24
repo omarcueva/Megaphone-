@@ -184,6 +184,14 @@ fun AudioSettingsSheet(
                             engineState.routeState.availableBluetoothDevices.joinToString(", ")
                         }
                     )
+                    DiagnosticRow(
+                        "App Devices (BT)",
+                        if (engineState.connectedPeerCount > 0) {
+                            "${engineState.connectedPeerCount} connected (16 kHz)"
+                        } else {
+                            "None connected"
+                        }
+                    )
                 }
             }
         }

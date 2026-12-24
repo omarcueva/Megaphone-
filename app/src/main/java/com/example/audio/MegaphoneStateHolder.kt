@@ -5,6 +5,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 
+enum class AppMode {
+    BROADCAST,
+    RECEIVE
+}
+
 enum class OutputRouteType {
     BLUETOOTH_A2DP,
     BLUETOOTH_SCO,
@@ -13,6 +18,32 @@ enum class OutputRouteType {
     PHONE_SPEAKER,
     NONE
 }
+
+enum class PeerConnectionStatus {
+    DISCONNECTED,
+    CONNECTING,
+    CONNECTED,
+    FAILED
+}
+
+data class PeerDeviceItem(
+    val address: String,
+    val name: String,
+    val isBonded: Boolean,
+    val status: PeerConnectionStatus = PeerConnectionStatus.DISCONNECTED
+)
+
+data class ReceiverState(
+    val isListening: Boolean = false,
+    val isConnected: Boolean = false,
+    val hostDeviceName: String? = null,
+    val isHostMuted: Boolean = false,
+    val isLocalMuted: Boolean = false,
+    val volume: Float = 0.90f,
+    val vuLevel: Float = 0f,
+    val peakDbfs: Float = -54f,
+    val estimatedLatencyMs: Int = 24
+)
 
 data class AudioRouteState(
     val bluetoothConnected: Boolean = false,
@@ -43,6 +74,12 @@ data class MegaphoneEngineState(
     val nsSupported: Boolean = false,
     val echoFilterEnabled: Boolean = false,
     val lowLatencyScoMode: Boolean = false,
+    val playOnLocalOutput: Boolean = true,
+    val bluetoothEnabledOnPhone: Boolean = true,
+    val isScanningPeers: Boolean = false,
+    val peerDevices: List<PeerDeviceItem> = emptyList(),
+    val connectedPeerCount: Int = 0,
+    val receiverState: ReceiverState = ReceiverState(),
     val routeState: AudioRouteState = AudioRouteState(),
     val errorMessage: String? = null
 )
