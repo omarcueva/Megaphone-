@@ -47,6 +47,7 @@ jobs:
       - name: Verify Firebase config (google-services.json)
         env:
           GOOGLE_SERVICES_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+          RECAPTCHA_SITE_KEY: ${{ secrets.RECAPTCHA_SITE_KEY }}
         run: |
           if [ -n "$GOOGLE_SERVICES_JSON" ]; then
             printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
@@ -54,6 +55,16 @@ jobs:
           if [ ! -f app/google-services.json ]; then
             echo "::error::Missing app/google-services.json. Commit app/google-services.json to this repo or add it as the GOOGLE_SERVICES_JSON GitHub Actions secret so Firebase AI Logic voice translation works."
             exit 1
+          fi
+          if [ -n "$RECAPTCHA_SITE_KEY" ]; then
+            cat > app/src/main/res/values/firebase_applet_config.xml <<EOF
+          <?xml version="1.0" encoding="utf-8" standalone="no"?>
+          <resources>
+              <string name="recaptcha_site_key" translatable="false">${RECAPTCHA_SITE_KEY}</string>
+          </resources>
+          EOF
+          elif [ ! -f app/src/main/res/values/firebase_applet_config.xml ]; then
+            echo "::warning::app/src/main/res/values/firebase_applet_config.xml is missing. Add RECAPTCHA_SITE_KEY as a GitHub Actions secret so sideloaded debug APKs pass Firebase App Check attestation."
           fi
 
       - name: Set up Gradle

@@ -99,15 +99,28 @@ class GeminiVoiceTranslator(
         ensureFirebaseInitialized()
 
         val prompt = TranslationTextHelper.buildPrompt(cleanedInput, sourceLanguage, targetLanguage)
-        val rawOutput = runWithFallback { model ->
-            val buffer = StringBuilder()
-            model.generateContentStream(prompt).collect { chunk ->
-                val delta = chunk.text
-                if (!delta.isNullOrEmpty()) {
-                    buffer.append(delta)
+        val rawOutput = try {
+            runWithFallback { model ->
+                val buffer = StringBuilder()
+                model.generateContentStream(prompt).collect { chunk ->
+                    val delta = chunk.text
+                    if (!delta.isNullOrEmpty()) {
+                        buffer.append(delta)
+                    }
                 }
+                buffer.toString()
             }
-            buffer.toString()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            val msg = e.localizedMessage.orEmpty()
+            if (msg.contains("app check", ignoreCase = true)) {
+                throw IllegalStateException(
+                    "$msg Ensure firebase_applet_config.xml (RECAPTCHA_SITE_KEY) is included in this build or register this device's debug token in Firebase App Check.",
+                    e
+                )
+            }
+            throw e
         }
 
         val sanitized = TranslationTextHelper.sanitizeTranslationOutput(rawOutput)
