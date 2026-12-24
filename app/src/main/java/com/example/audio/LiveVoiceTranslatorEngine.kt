@@ -15,9 +15,7 @@ import com.example.R
 import com.google.firebase.Firebase
 import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.ai
-import com.google.firebase.ai.type.ActivityDetectionConfig
 import com.google.firebase.ai.type.AudioTranscriptionConfig
-import com.google.firebase.ai.type.ContextWindowCompressionConfig
 import com.google.firebase.ai.type.InlineData
 import com.google.firebase.ai.type.InlineDataPart
 import com.google.firebase.ai.type.LiveServerContent
@@ -26,9 +24,7 @@ import com.google.firebase.ai.type.LiveSession
 import com.google.firebase.ai.type.PublicPreviewAPI
 import com.google.firebase.ai.type.RealtimeInputConfig
 import com.google.firebase.ai.type.ResponseModality
-import com.google.firebase.ai.type.SlidingWindow
-import com.google.firebase.ai.type.SpeechConfig
-import com.google.firebase.ai.type.Voice
+import com.google.firebase.ai.type.ServiceConnectionHandshakeFailedException
 import com.google.firebase.ai.type.content
 import com.google.firebase.ai.type.liveGenerationConfig
 import kotlinx.coroutines.CancellationException
@@ -53,36 +49,49 @@ import kotlin.math.max
 import kotlin.math.sqrt
 
 private const val TAG = "LiveVoiceTranslator"
-private const val LIVE_MODEL_NAME = "gemini-4-live"
-private const val LIVE_VOICE_NAME = "Fola"
 private const val INPUT_SAMPLE_RATE_HZ = 16000
 private const val INPUT_CHUNK_SAMPLES = 1600 // 100 ms @ 16 kHz mono PCM16
 private const val INPUT_MIME_TYPE = "audio/pcm;rate=16000"
 private const val DEFAULT_OUTPUT_SAMPLE_RATE_HZ = 24000
-private const val CONNECT_TIMEOUT_MS = 15_000L
-private const val MAX_TRANSIENT_RECONNECTS = 5
+private const val CONNECT_TIMEOUT_MS = 10_000L
+private const val MAX_TRANSIENT_RECONNECTS = 3
 
 /**
- * True simultaneous speech-to-speech live translation engine powered by the Gemini Live API
- * (`gemini-4-live` via Firebase AI Logic):
+ * Simultaneous speech-to-speech live translation engine for Mic (broadcast) mode.
  *
- * 1. Keeps the phone microphone open continuously with [AudioRecord] (16 kHz mono PCM16) and
- *    hardware [AcousticEchoCanceler] + [NoiseSuppressor] when available, streaming chunks
- *    directly over a persistent bidirectional WebSocket session — the speaker never has to stop
- *    between sentences and Android `SpeechRecognizer` is never torn down or recreated.
- * 2. Configures [RealtimeInputConfig.ActivityHandling.NO_INTERRUPT] so speaking the next phrase
- *    never cuts off the ongoing translation of the previous phrase.
- * 3. Streams incoming 24 kHz translated PCM16 audio into [LiveAudioOutputQueue], which plays
- *    smoothly on the selected local/Bluetooth speaker AND fans out strictly paced 20 ms 16 kHz
- *    frames to all connected Android Lingote peer devices (never falling back to local-only TTS).
- * 4. Automatically reconnects on `LiveServerGoAway` or transient network disconnects, and
- *    surfaces non-transient configuration/App Check errors transparently.
+ * Strategy:
+ * 1. Connects to the Gemini Live API via progressive handshake profiles (starting with
+ *    `gemini-4-live` + `NO_INTERRUPT` + transcriptions, falling back to minimal `gemini-4-live`,
+ *    then `gemini-3.8-live`) so unsupported optional setup fields never break the connection.
+ * 2. When a Live session connects, keeps the mic open continuously with [AudioRecord] and streams
+ *    16 kHz PCM16 audio while receiving 24 kHz translated speech into [LiveAudioOutputQueue]
+ *    (playing locally and fanning out strictly paced 16 kHz frames to connected Android speakers).
+ * 3. If the server closes every Live WebSocket handshake with
+ *    [ServiceConnectionHandshakeFailedException] ("Channel was closed by the server."), seamlessly
+ *    switches to [PipelinedVoiceTranslator] (continuous VAD + `gemini-3.5-flash-lite` audio
+ *    translation + timed TTS WAV → [LiveAudioOutputQueue]) with an honest amber status note.
+ *    Non-transient errors (App Check, HTTP 400/401/403, missing Firebase config) are always
+ *    surfaced transparently in red.
  */
 @OptIn(PublicPreviewAPI::class)
 class LiveVoiceTranslatorEngine(
     private val context: Context,
     private val router: BluetoothAudioRouter
 ) {
+    private data class LiveConnectProfile(
+        val modelName: String,
+        val enableTranscriptions: Boolean,
+        val enableNoInterrupt: Boolean,
+        val label: String
+    )
+
+    private val connectProfiles = listOf(
+        LiveConnectProfile("gemini-4-live", enableTranscriptions = true, enableNoInterrupt = true, label = "gemini-4-live/no-interrupt"),
+        LiveConnectProfile("gemini-4-live", enableTranscriptions = true, enableNoInterrupt = false, label = "gemini-4-live/transcriptions"),
+        LiveConnectProfile("gemini-4-live", enableTranscriptions = false, enableNoInterrupt = false, label = "gemini-4-live/minimal"),
+        LiveConnectProfile("gemini-3.8-live", enableTranscriptions = true, enableNoInterrupt = false, label = "gemini-3.8-live/transcriptions")
+    )
+
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val running = AtomicBoolean(false)
     private val activeSession = AtomicReference<LiveSession?>(null)
@@ -110,6 +119,17 @@ class LiveVoiceTranslatorEngine(
             }
         }
     )
+
+    private val pipelinedTranslator by lazy {
+        PipelinedVoiceTranslator(
+            context = context,
+            router = router,
+            outputQueue = outputQueue,
+            isRunning = { running.get() },
+            isMuted = { isMuted },
+            onFatalError = { msg -> surfaceFatalError(msg) }
+        )
+    }
 
     @Volatile
     private var outputVolume: Float = 0.85f
@@ -292,6 +312,8 @@ class LiveVoiceTranslatorEngine(
         targetLang: VoiceLanguage
     ) {
         var attempt = 0
+        var activeProfileIndex = 0
+
         while (running.get() && currentCoroutineContext().isActive) {
             try {
                 ensureFirebaseInitialized()
@@ -314,10 +336,22 @@ class LiveVoiceTranslatorEngine(
                     )
                 }
 
-                val liveModel = buildLiveModel(sourceLang, targetLang)
-                val session = withTimeout(CONNECT_TIMEOUT_MS) {
-                    liveModel.connect()
+                val connectResult = connectWithProgressiveFallback(
+                    sourceLang = sourceLang,
+                    targetLang = targetLang,
+                    startIndex = activeProfileIndex
+                )
+
+                val session = connectResult?.first
+                if (session == null) {
+                    // Every Live WebSocket handshake was closed by the server -> switch cleanly to
+                    // continuous pipelined audio translation so mic audio is captured & broadcast.
+                    Log.w(TAG, "All Gemini Live WebSocket profiles rejected handshake; switching to continuous pipelined mode.")
+                    pipelinedTranslator.run(sourceLang, targetLang)
+                    return
                 }
+
+                activeProfileIndex = connectResult.second
                 activeSession.set(session)
                 attempt = 0
 
@@ -350,7 +384,8 @@ class LiveVoiceTranslatorEngine(
                 attempt++
                 Log.w(TAG, "Gemini Live connect timed out (attempt $attempt)", e)
                 if (attempt > MAX_TRANSIENT_RECONNECTS) {
-                    surfaceFatalError(context.getString(R.string.translation_error_timeout))
+                    Log.w(TAG, "Gemini Live timed out repeatedly; switching to continuous pipelined mode.")
+                    pipelinedTranslator.run(sourceLang, targetLang)
                     return
                 }
                 delay(backoffDelayMs(attempt))
@@ -362,7 +397,8 @@ class LiveVoiceTranslatorEngine(
                 }
                 attempt++
                 if (attempt > MAX_TRANSIENT_RECONNECTS) {
-                    surfaceFatalError(formatActionableError(e))
+                    Log.w(TAG, "Gemini Live exhausted reconnects; switching to continuous pipelined mode.")
+                    pipelinedTranslator.run(sourceLang, targetLang)
                     return
                 }
                 delay(backoffDelayMs(attempt))
@@ -371,12 +407,43 @@ class LiveVoiceTranslatorEngine(
     }
 
     /**
-     * Runs continuous mic capture (16 kHz PCM16 upload) and live translated audio reception
-     * (24 kHz PCM16 playback + 16 kHz peer fan-out) concurrently over the same WebSocket.
-     *
-     * Returns `true` if the session should transparently reconnect (e.g. `LiveServerGoAway`
-     * or normal remote idle close while the user is still broadcasting).
+     * Tries Live API profiles from richest to minimal. Returns null ONLY when the server
+     * rejects the WebSocket handshake across all profiles with [ServiceConnectionHandshakeFailedException]
+     * (so the caller can engage continuous pipelined mode). Non-handshake fatal errors
+     * (App Check, 401/403, missing FirebaseApp) are rethrown immediately.
      */
+    private suspend fun connectWithProgressiveFallback(
+        sourceLang: VoiceLanguage,
+        targetLang: VoiceLanguage,
+        startIndex: Int
+    ): Pair<LiveSession, Int>? {
+        val safeStart = startIndex.coerceIn(0, connectProfiles.lastIndex)
+        for (idx in safeStart until connectProfiles.size) {
+            currentCoroutineContext().ensureActive()
+            val profile = connectProfiles[idx]
+            try {
+                Log.i(TAG, "Connecting Gemini Live profile=${profile.label}")
+                val model = buildLiveModel(sourceLang, targetLang, profile)
+                val session = withTimeout(CONNECT_TIMEOUT_MS) { model.connect() }
+                Log.i(TAG, "Gemini Live connected using profile=${profile.label}")
+                return session to idx
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: ServiceConnectionHandshakeFailedException) {
+                val msg = e.message.orEmpty()
+                if (msg.contains("app check", ignoreCase = true) ||
+                    msg.contains("403") ||
+                    msg.contains("401") ||
+                    msg.contains("permission", ignoreCase = true)
+                ) {
+                    throw e
+                }
+                Log.w(TAG, "Live handshake failed for ${profile.label}: $msg")
+            }
+        }
+        return null
+    }
+
     private suspend fun runFullDuplexSession(session: LiveSession): Boolean {
         val reconnectRequested = AtomicBoolean(false)
         val inputTranscript = StringBuilder()
@@ -446,12 +513,9 @@ class LiveVoiceTranslatorEngine(
                                 turnResetPending = true
                             }
                         }
-                        else -> {
-                            // SetupComplete / Tool / Unknown messages require no action for interpreter mode
-                        }
+                        else -> Unit
                     }
                 }
-                // Flow finished cleanly (server closed socket while still live)
                 if (running.get()) {
                     reconnectRequested.set(true)
                 }
@@ -506,12 +570,8 @@ class LiveVoiceTranslatorEngine(
             throw IllegalStateException(context.getString(R.string.translation_mic_init_error))
         }
 
-        // Always capture from the phone's built-in microphone
-        router.findBuiltInMic()?.let { builtInMic ->
-            record.setPreferredDevice(builtInMic)
-        }
+        router.findBuiltInMic()?.let { record.setPreferredDevice(it) }
 
-        // Hardware AEC/NS keeps simultaneous speaker output from echoing back into the translator
         val aec = if (AcousticEchoCanceler.isAvailable()) {
             runCatching {
                 AcousticEchoCanceler.create(record.audioSessionId)?.apply { enabled = true }
@@ -542,11 +602,8 @@ class LiveVoiceTranslatorEngine(
                     continue
                 }
 
-                if (isMuted) {
-                    continue
-                }
+                if (isMuted) continue
 
-                // Update VU meter from live mic while translated audio isn't driving the meter
                 val nowNs = System.nanoTime()
                 if (!outputQueue.isSpeaking() && nowNs - lastMeterUpdateNs >= 50_000_000L) {
                     lastMeterUpdateNs = nowNs
@@ -582,33 +639,21 @@ class LiveVoiceTranslatorEngine(
 
     private fun buildLiveModel(
         sourceLang: VoiceLanguage,
-        targetLang: VoiceLanguage
+        targetLang: VoiceLanguage,
+        profile: LiveConnectProfile
     ) = Firebase.ai.liveModel(
-        modelName = LIVE_MODEL_NAME,
+        modelName = profile.modelName,
         generationConfig = liveGenerationConfig {
             responseModality = ResponseModality.AUDIO
-            temperature = 0.2f
-            speechConfig = SpeechConfig(voice = Voice(LIVE_VOICE_NAME))
-            inputAudioTranscription = AudioTranscriptionConfig()
-            outputAudioTranscription = AudioTranscriptionConfig()
-            contextWindowCompression = ContextWindowCompressionConfig(
-                triggerTokens = 8192,
-                slidingWindow = SlidingWindow(targetTokens = 4096)
-            )
-            realtimeInputConfig = RealtimeInputConfig.builder()
-                // NO_INTERRUPT allows the speaker to keep talking continuously while
-                // the previous translated phrase finishes playing on the destination speaker.
-                .setActivityHandling(RealtimeInputConfig.ActivityHandling.NO_INTERRUPT)
-                .setTurnCoverage(RealtimeInputConfig.TurnCoverage.ONLY_ACTIVITY)
-                .setAutomaticActivityDetection(
-                    ActivityDetectionConfig.builder()
-                        .setStartSensitivity(ActivityDetectionConfig.Sensitivity.HIGH)
-                        .setEndSensitivity(ActivityDetectionConfig.Sensitivity.HIGH)
-                        .setPrefixPaddingMs(120)
-                        .setSilenceDurationMs(300)
-                        .build()
-                )
-                .build()
+            if (profile.enableTranscriptions) {
+                inputAudioTranscription = AudioTranscriptionConfig()
+                outputAudioTranscription = AudioTranscriptionConfig()
+            }
+            if (profile.enableNoInterrupt) {
+                realtimeInputConfig = RealtimeInputConfig.builder()
+                    .setActivityHandling(RealtimeInputConfig.ActivityHandling.NO_INTERRUPT)
+                    .build()
+            }
         },
         systemInstruction = content {
             text(TranslationTextHelper.buildSimultaneousSystemPrompt(sourceLang, targetLang))
@@ -676,13 +721,10 @@ class LiveVoiceTranslatorEngine(
         }
     }
 
-    private fun backoffDelayMs(attempt: Int): Long {
-        return when (attempt) {
-            1 -> 500L
-            2 -> 1000L
-            3 -> 2000L
-            else -> 4000L
-        }
+    private fun backoffDelayMs(attempt: Int): Long = when (attempt) {
+        1 -> 500L
+        2 -> 1000L
+        else -> 2000L
     }
 
     private class ReconnectSignalException : RuntimeException()

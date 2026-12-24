@@ -223,6 +223,70 @@ class TranslationSupportTest {
         assertTrue(prompt.contains("ONLY", ignoreCase = false))
     }
 
+    @Test
+    fun `wav pcm encoder round-trips cleanly through wav pcm parser`() {
+        val samples = ShortArray(1600) { i -> ((kotlin.math.sin(i * 0.1) * 12000.0).toInt()).toShort() }
+        val encoded = WavPcmEncoder.encodeMono16Bit(samples, sampleRateHz = 16000)
+        assertEquals(44 + samples.size * 2, encoded.size)
+
+        val parsed = WavPcmParser.parse(encoded)
+        assertNotNull(parsed)
+        assertEquals(16000, parsed!!.sampleRateHz)
+        assertArrayEquals(samples, parsed.monoSamples)
+    }
+
+    @Test
+    fun `vad chunker ignores silence and emits speech phrase after pause`() {
+        val chunker = StreamingVadChunker(
+            sampleRateHz = 16000,
+            speechRmsThreshold = 0.02f,
+            silenceBreakMs = 300,
+            minSpeechMs = 200,
+            maxPhraseMs = 2000,
+            preRollMs = 100
+        )
+        val silenceFrame = ShortArray(800) { 0 } // 50ms
+        val speechFrame = ShortArray(800) { 5000 } // 50ms (~0.15 RMS)
+
+        // Pure silence emits nothing
+        repeat(10) {
+            assertTrue(chunker.feed(silenceFrame).isEmpty())
+        }
+
+        // 300ms speech emits nothing yet (still speaking)
+        repeat(6) {
+            assertTrue(chunker.feed(speechFrame).isEmpty())
+        }
+
+        // 300ms trailing silence triggers emission (includes pre-roll + speech + trailing silence)
+        var emitted = emptyList<ShortArray>()
+        repeat(6) {
+            val out = chunker.feed(silenceFrame)
+            if (out.isNotEmpty()) emitted = out
+        }
+        assertEquals(1, emitted.size)
+        assertTrue("Expected >= 10000 samples including pre-roll", emitted[0].size >= 10000)
+    }
+
+    @Test
+    fun `vad chunker slices continuous nonstop speech at maxPhraseMs`() {
+        val chunker = StreamingVadChunker(
+            sampleRateHz = 16000,
+            speechRmsThreshold = 0.02f,
+            silenceBreakMs = 300,
+            minSpeechMs = 200,
+            maxPhraseMs = 1000,
+            preRollMs = 0
+        )
+        val speechFrame = ShortArray(800) { 5000 } // 50ms
+        val emitted = mutableListOf<ShortArray>()
+        repeat(25) { // 1.25s continuous speech
+            emitted.addAll(chunker.feed(speechFrame))
+        }
+        assertEquals(1, emitted.size)
+        assertEquals(16000, emitted[0].size)
+    }
+
     private fun buildWav(
         sampleRate: Int,
         channels: Int,

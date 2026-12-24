@@ -91,8 +91,8 @@
     <string name="notification_action_stop">Stop</string>
 
     <string name="translation_card_title">Voice Translation</string>
-    <string name="translation_input_label">Input Voice</string>
-    <string name="translation_output_label">Output Voice</string>
+    <string name="translation_input_label">Input</string>
+    <string name="translation_output_label">Output</string>
     <string name="translation_picker_input_title">Choose Input Voice Language</string>
     <string name="translation_picker_output_title">Choose Output Voice Language</string>
     <string name="translation_badge_direct">Direct Mic</string>
@@ -110,6 +110,7 @@
     <string name="translation_tts_unavailable">Text-to-speech voice engine is unavailable on this device.</string>
     <string name="translation_tts_lang_missing_fmt">Install the %1$s speech voice in Android Text-to-Speech settings for best spoken output.</string>
     <string name="translation_reconnecting_fmt">Reconnecting live translator (%1$d/%2$d)…</string>
+    <string name="translation_pipelined_note">Live stream unavailable — using continuous voice mode.</string>
     <string name="translation_error_timeout">Translation timed out. Please try speaking again.</string>
     <string name="translation_error_generic">Could not translate live audio. Check your connection and try again.</string>
     <string name="translation_mic_init_error">Unable to open microphone for live translation.</string>
