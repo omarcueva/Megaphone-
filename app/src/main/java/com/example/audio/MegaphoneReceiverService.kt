@@ -258,7 +258,7 @@ class MegaphoneReceiverService : Service() {
 
     private fun handleConnectedBroadcaster(socket: BluetoothSocket, defaultHostName: String) {
         val sampleRate = MegaphonePeerProtocol.STREAM_SAMPLE_RATE_HZ
-        val audioTrack = createReceiverAudioTrack(sampleRate) ?: return
+        var audioTrack = createReceiverAudioTrack(sampleRate) ?: return
         val headerBuf = ByteArray(MegaphonePeerProtocol.HEADER_SIZE)
         val payloadBuf = ByteArray(MegaphonePeerProtocol.MAX_PAYLOAD_BYTES)
         val sampleBuf = ShortArray(MegaphonePeerProtocol.MAX_PAYLOAD_BYTES / 2)
@@ -324,7 +324,19 @@ class MegaphoneReceiverService : Service() {
                             }
                         }
 
-                        audioTrack.write(sampleBuf, 0, count, AudioTrack.WRITE_BLOCKING)
+                        val written = audioTrack.write(sampleBuf, 0, count, AudioTrack.WRITE_BLOCKING)
+                        if (written < 0) {
+                            // Recover cleanly if the output route changed or AudioTrack died
+                            runCatching {
+                                audioTrack.pause()
+                                audioTrack.flush()
+                                audioTrack.stop()
+                                audioTrack.release()
+                            }
+                            audioTrack = createReceiverAudioTrack(sampleRate) ?: break
+                            audioTrack.play()
+                            audioTrack.write(sampleBuf, 0, count, AudioTrack.WRITE_BLOCKING)
+                        }
 
                         val now = System.nanoTime()
                         if (now - lastMeterUpdateNs >= 40_000_000L) {
@@ -370,12 +382,12 @@ class MegaphoneReceiverService : Service() {
         )
         if (minBuf <= 0) return null
 
-        // Target ~40 ms jitter-resistant buffer (640 frames @ 16 kHz) for crisp Bluetooth RFCOMM playback
+        // Target ~80 ms jitter-resistant buffer (1280 frames @ 16 kHz) for smooth Bluetooth RFCOMM playback
         val chunkFrames = 320
-        val targetBufBytes = max(minBuf, chunkFrames * 3 * 2)
+        val targetBufBytes = max(minBuf * 2, chunkFrames * 6 * 2)
 
         val attributes = AudioAttributes.Builder()
-            .setUsage(AudioAttributes.USAGE_GAME)
+            .setUsage(AudioAttributes.USAGE_MEDIA)
             .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
             .build()
 
@@ -401,7 +413,8 @@ class MegaphoneReceiverService : Service() {
             return null
         }
 
-        val desiredFrames = min(chunkFrames * 2, track.bufferCapacityInFrames)
+        val minFrames = max(minBuf / 2, chunkFrames * 4)
+        val desiredFrames = min(minFrames, track.bufferCapacityInFrames)
         track.setBufferSizeInFrames(desiredFrames)
         return track
     }

@@ -80,6 +80,7 @@ fun VoiceLanguageCard(
     val translating = translationState.isTranslationEnabled
     val badgeColor = when {
         translating && translationState.phase == TranslationPhase.ERROR -> AlertCrimson
+        translating && translationState.phase == TranslationPhase.CONNECTING -> PeakAmber
         translating && translationState.phase == TranslationPhase.TRANSLATING -> PeakAmber
         translating && translationState.phase == TranslationPhase.SPEAKING -> LiveEmerald
         translating && isBroadcasting && !isMuted -> BluetoothAzure
@@ -89,6 +90,7 @@ fun VoiceLanguageCard(
 
     val badgeLabel = when {
         !translating -> stringResource(R.string.translation_badge_direct)
+        translationState.phase == TranslationPhase.CONNECTING -> stringResource(R.string.translation_phase_connecting)
         translationState.phase == TranslationPhase.TRANSLATING -> stringResource(R.string.translation_phase_translating)
         translationState.phase == TranslationPhase.SPEAKING -> stringResource(R.string.translation_phase_speaking)
         translationState.phase == TranslationPhase.ERROR -> stringResource(R.string.translation_phase_error)

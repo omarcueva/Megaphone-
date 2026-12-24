@@ -34,7 +34,7 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 object BluetoothPeerManager {
 
-    private const val MAX_QUEUED_FRAMES_PER_PEER = 6
+    private const val MAX_QUEUED_FRAMES_PER_PEER = 25
 
     private val sequenceCounter = AtomicInteger(0)
     private val activePeers = ConcurrentHashMap<String, PeerConnection>()

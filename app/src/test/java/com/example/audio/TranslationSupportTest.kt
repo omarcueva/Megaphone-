@@ -186,6 +186,43 @@ class TranslationSupportTest {
         assertTrue(cancelled)
     }
 
+    @Test
+    fun `pcm bytes converter round-trips little-endian pcm16 samples accurately`() {
+        val original = shortArrayOf(0, 1, -1, 12345, -12345, Short.MAX_VALUE, Short.MIN_VALUE)
+        val encoded = PcmBytesConverter.shortsToLittleEndianBytes(original)
+        assertEquals(original.size * 2, encoded.size)
+        val decoded = PcmBytesConverter.littleEndianBytesToShorts(encoded)
+        assertArrayEquals(original, decoded)
+    }
+
+    @Test
+    fun `pcm bytes converter handles empty and odd-length trailing byte safely`() {
+        assertEquals(0, PcmBytesConverter.littleEndianBytesToShorts(ByteArray(0)).size)
+        val decoded = PcmBytesConverter.littleEndianBytesToShorts(byteArrayOf(0x34, 0x12, 0x7F))
+        assertArrayEquals(shortArrayOf(0x1234), decoded)
+    }
+
+    @Test
+    fun `pcm sample rate parser extracts rate from mime type with fallback`() {
+        assertEquals(24000, PcmSampleRateParser.parseSampleRate("audio/pcm;rate=24000"))
+        assertEquals(16000, PcmSampleRateParser.parseSampleRate("audio/pcm; rate=16000"))
+        assertEquals(24000, PcmSampleRateParser.parseSampleRate("audio/pcm"))
+        assertEquals(24000, PcmSampleRateParser.parseSampleRate(null))
+        assertEquals(24000, PcmSampleRateParser.parseSampleRate("audio/pcm;rate=999999"))
+    }
+
+    @Test
+    fun `simultaneous system prompt instructs continuous spoken translation only`() {
+        val prompt = TranslationTextHelper.buildSimultaneousSystemPrompt(
+            sourceLanguage = TranslationLanguages.findByCode("en-US"),
+            targetLanguage = TranslationLanguages.findByCode("es-ES")
+        )
+        assertTrue(prompt.contains("simultaneous", ignoreCase = true))
+        assertTrue(prompt.contains("English (en-US)"))
+        assertTrue(prompt.contains("Spanish (es-ES)"))
+        assertTrue(prompt.contains("ONLY", ignoreCase = false))
+    }
+
     private fun buildWav(
         sampleRate: Int,
         channels: Int,

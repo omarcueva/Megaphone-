@@ -96,20 +96,23 @@
     <string name="translation_picker_input_title">Choose Input Voice Language</string>
     <string name="translation_picker_output_title">Choose Output Voice Language</string>
     <string name="translation_badge_direct">Direct Mic</string>
-    <string name="translation_badge_active">AI Translate</string>
+    <string name="translation_badge_active">Simultaneous</string>
+    <string name="translation_phase_connecting">Connecting…</string>
     <string name="translation_phase_listening">Listening…</string>
     <string name="translation_phase_translating">Translating…</string>
     <string name="translation_phase_speaking">Speaking…</string>
     <string name="translation_phase_error">Error</string>
-    <string name="translation_direct_hint">Same language — live zero-delay mic passthrough. Pick a different output language to translate voice in real time.</string>
-    <string name="translation_ready_hint_fmt">Tap to Speak: Lingote will listen in %1$s, translate with AI, and speak out in %2$s.</string>
+    <string name="translation_direct_hint">Same language — live zero-delay mic passthrough. Pick a different output language for simultaneous AI voice translation.</string>
+    <string name="translation_ready_hint_fmt">Tap to Speak: Keep speaking naturally in %1$s — Lingote translates simultaneously into %2$s.</string>
     <string name="translation_heard_label">Heard</string>
     <string name="translation_spoken_label">Spoken Output</string>
     <string name="translation_stt_unavailable">Speech recognition is not available on this device.</string>
     <string name="translation_tts_unavailable">Text-to-speech voice engine is unavailable on this device.</string>
     <string name="translation_tts_lang_missing_fmt">Install the %1$s speech voice in Android Text-to-Speech settings for best spoken output.</string>
+    <string name="translation_reconnecting_fmt">Reconnecting live translator (%1$d/%2$d)…</string>
     <string name="translation_error_timeout">Translation timed out. Please try speaking again.</string>
-    <string name="translation_error_generic">Could not translate phrase. Check your connection and try again.</string>
+    <string name="translation_error_generic">Could not translate live audio. Check your connection and try again.</string>
+    <string name="translation_mic_init_error">Unable to open microphone for live translation.</string>
 
     <string name="receiver_notif_channel_name">Lingote Speaker Receiver</string>
     <string name="receiver_notif_channel_desc">Plays incoming live audio from another Lingote device in the background</string>

@@ -85,4 +85,26 @@ class VoiceLanguageCardRobolectricTest {
         composeTestRule.waitForIdle()
         assertEquals("fr-FR", selectedInput)
     }
+
+    @Test
+    fun `connecting phase displays connecting badge for simultaneous live session`() {
+        composeTestRule.setContent {
+            MegaphoneTheme(darkTheme = true) {
+                VoiceLanguageCard(
+                    translationState = TranslationState(
+                        inputLanguageCode = "en-US",
+                        outputLanguageCode = "es-ES",
+                        phase = TranslationPhase.CONNECTING
+                    ),
+                    isBroadcasting = true,
+                    isMuted = false,
+                    onSelectInputLanguage = {},
+                    onSelectOutputLanguage = {},
+                    onSwapLanguages = {}
+                )
+            }
+        }
+        composeTestRule.waitForIdle()
+        composeTestRule.onNodeWithText("Connecting…").assertIsDisplayed()
+    }
 }
