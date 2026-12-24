@@ -48,7 +48,7 @@ private const val TAG = "LiveVoiceTranslator"
 class LiveVoiceTranslatorEngine(
     private val context: Context,
     private val router: BluetoothAudioRouter,
-    private val translator: VoiceTranslator = GeminiVoiceTranslator()
+    private val translator: VoiceTranslator = GeminiVoiceTranslator(context)
 ) {
     private val engineScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val running = AtomicBoolean(false)

@@ -11,7 +11,7 @@
     <string name="mode_tab_receive">Speaker</string>
 
     <string name="tap_to_speak">TAP TO SPEAK</string>
-    <string name="broadcasting_live">BROADCASTING</string>
+    <string name="broadcasting_live">LIVE</string>
     <string name="mic_is_muted">MIC MUTED</string>
 
     <string name="tap_to_listen">TAP TO LISTEN</string>

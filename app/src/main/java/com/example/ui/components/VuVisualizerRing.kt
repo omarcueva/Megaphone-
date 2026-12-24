@@ -260,8 +260,11 @@ fun VuVisualizerRing(
                             isBroadcasting -> stringResource(R.string.broadcasting_live)
                             else -> stringResource(R.string.tap_to_speak)
                         },
-                        style = MaterialTheme.typography.labelLarge,
-                        color = if (isBroadcasting) Color.White else MaterialTheme.colorScheme.onSurface
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (isBroadcasting) Color.White else MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1,
+                        softWrap = false,
+                        textAlign = androidx.compose.ui.text.style.TextAlign.Center
                     )
                 }
             }

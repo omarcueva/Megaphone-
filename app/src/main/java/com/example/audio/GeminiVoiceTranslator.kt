@@ -1,7 +1,9 @@
 package com.example.audio
 
+import android.content.Context
 import android.util.Log
 import com.google.firebase.Firebase
+import com.google.firebase.FirebaseApp
 import com.google.firebase.ai.GenerativeModel
 import com.google.firebase.ai.ai
 import com.google.firebase.ai.type.QuotaExceededException
@@ -44,7 +46,9 @@ private val SYSTEM_PROMPT = content {
     )
 }
 
-class GeminiVoiceTranslator : VoiceTranslator {
+class GeminiVoiceTranslator(
+    private val context: Context? = null
+) : VoiceTranslator {
 
     private fun createModel(modelName: String, level: ThinkingLevel): GenerativeModel =
         Firebase.ai.generativeModel(
@@ -68,6 +72,20 @@ class GeminiVoiceTranslator : VoiceTranslator {
         createModel(modelName = "gemini-4-hydrogen", level = ThinkingLevel.LOW)
     }
 
+    private fun ensureFirebaseInitialized() {
+        val ctx = context?.applicationContext ?: return
+        val existing = FirebaseApp.getApps(ctx).firstOrNull()
+        if (existing != null) return
+
+        val initialized = FirebaseApp.initializeApp(ctx)
+        if (initialized == null) {
+            throw IllegalStateException(
+                "Firebase is missing in this APK build. Include app/google-services.json " +
+                    "(or set the GOOGLE_SERVICES_JSON secret in GitHub Actions) and rebuild."
+            )
+        }
+    }
+
     override suspend fun translate(
         text: String,
         sourceLanguage: VoiceLanguage,
@@ -78,6 +96,7 @@ class GeminiVoiceTranslator : VoiceTranslator {
         if (!TranslationLanguages.isTranslationActive(sourceLanguage.code, targetLanguage.code)) {
             return cleanedInput
         }
+        ensureFirebaseInitialized()
 
         val prompt = TranslationTextHelper.buildPrompt(cleanedInput, sourceLanguage, targetLanguage)
         val rawOutput = runWithFallback { model ->
