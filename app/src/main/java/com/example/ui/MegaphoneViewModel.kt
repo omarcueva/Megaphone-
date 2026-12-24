@@ -67,6 +67,10 @@ class MegaphoneViewModel(application: Application) : AndroidViewModel(applicatio
                 ),
                 routeState = engine.routeState.copy(
                     bluetoothRouteEnabled = settings.bluetoothRouteEnabled
+                ),
+                translationState = engine.translationState.copy(
+                    inputLanguageCode = settings.inputLanguageCode,
+                    outputLanguageCode = settings.outputLanguageCode
                 )
             )
         }
@@ -184,6 +188,52 @@ class MegaphoneViewModel(application: Application) : AndroidViewModel(applicatio
         MegaphoneStateHolder.update { it.copy(echoFilterEnabled = enabled) }
         viewModelScope.launch {
             preferences.setEchoFilterEnabled(enabled)
+        }
+    }
+
+    fun setInputLanguage(code: String) {
+        MegaphoneStateHolder.update {
+            it.copy(
+                translationState = it.translationState.copy(
+                    inputLanguageCode = code,
+                    errorMessage = null
+                )
+            )
+        }
+        viewModelScope.launch {
+            preferences.setInputLanguageCode(code)
+        }
+    }
+
+    fun setOutputLanguage(code: String) {
+        MegaphoneStateHolder.update {
+            it.copy(
+                translationState = it.translationState.copy(
+                    outputLanguageCode = code,
+                    errorMessage = null
+                )
+            )
+        }
+        viewModelScope.launch {
+            preferences.setOutputLanguageCode(code)
+        }
+    }
+
+    fun swapLanguages() {
+        val current = uiState.value.engine.translationState
+        val newIn = current.outputLanguageCode
+        val newOut = current.inputLanguageCode
+        MegaphoneStateHolder.update {
+            it.copy(
+                translationState = it.translationState.copy(
+                    inputLanguageCode = newIn,
+                    outputLanguageCode = newOut,
+                    errorMessage = null
+                )
+            )
+        }
+        viewModelScope.launch {
+            preferences.setLanguages(newIn, newOut)
         }
     }
 

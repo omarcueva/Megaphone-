@@ -20,6 +20,10 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        // Configure Firebase App Check with launch intent before any UI, ViewModels, or Firebase calls
+        configureAppCheck(this, intent)
+
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
             navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT)
@@ -48,6 +52,9 @@ class MainActivity : ComponentActivity() {
                     onToggleMute = viewModel::toggleMute,
                     onVolumeChange = viewModel::setOutputVolume,
                     onGainDbChange = viewModel::setInputGainDb,
+                    onInputLanguageChange = viewModel::setInputLanguage,
+                    onOutputLanguageChange = viewModel::setOutputLanguage,
+                    onSwapLanguages = viewModel::swapLanguages,
                     onToggleBluetoothRoute = viewModel::setBluetoothRouteEnabled,
                     onTogglePlayLocalOutput = viewModel::setPlayOnLocalOutput,
                     onToggleLowLatencySco = viewModel::setLowLatencyScoMode,

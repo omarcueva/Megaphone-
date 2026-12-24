@@ -1,0 +1,247 @@
+package com.example.audio
+
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.test.runTest
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+
+class TranslationSupportTest {
+
+    @Test
+    fun `supported languages have unique codes and non-blank labels`() {
+        val codes = TranslationLanguages.supported.map { it.code.lowercase() }
+        assertEquals(codes.size, codes.toSet().size)
+        TranslationLanguages.supported.forEach { lang ->
+            assertTrue(lang.shortBadge.isNotBlank())
+            assertTrue(lang.englishName.isNotBlank())
+            assertTrue(lang.nativeName.isNotBlank())
+        }
+    }
+
+    @Test
+    fun `findByCode resolves exact case-insensitive and fallback defaults`() {
+        assertEquals("es-ES", TranslationLanguages.findByCode("es-ES").code)
+        assertEquals("fr-FR", TranslationLanguages.findByCode("FR-fr").code)
+        assertEquals(TranslationLanguages.DEFAULT_CODE, TranslationLanguages.findByCode("xx-ZZ").code)
+    }
+
+    @Test
+    fun `isTranslationActive only enables when input and output differ`() {
+        assertFalse(TranslationLanguages.isTranslationActive("en-US", "en-US"))
+        assertFalse(TranslationLanguages.isTranslationActive("es-ES", "ES-es"))
+        assertTrue(TranslationLanguages.isTranslationActive("en-US", "es-ES"))
+    }
+
+    @Test
+    fun `buildPrompt contains language names codes and trimmed phrase`() {
+        val prompt = TranslationTextHelper.buildPrompt(
+            text = "  Hello world  ",
+            sourceLanguage = TranslationLanguages.findByCode("en-US"),
+            targetLanguage = TranslationLanguages.findByCode("es-ES")
+        )
+        assertTrue(prompt.contains("English (en-US)"))
+        assertTrue(prompt.contains("Spanish (es-ES)"))
+        assertTrue(prompt.endsWith("Hello world"))
+    }
+
+    @Test
+    fun `sanitizeTranslationOutput strips quotes and collapses whitespace`() {
+        assertEquals("", TranslationTextHelper.sanitizeTranslationOutput("   "))
+        assertEquals("Hola mundo", TranslationTextHelper.sanitizeTranslationOutput("\"Hola\n  mundo\""))
+        assertEquals("Bonjour tout le monde", TranslationTextHelper.sanitizeTranslationOutput("\u201CBonjour\t tout le monde\u201D"))
+        assertEquals("Guten Tag", TranslationTextHelper.sanitizeTranslationOutput("  Guten   Tag  "))
+    }
+
+    @Test
+    fun `wav parser decodes 16-bit mono pcm16 exactly`() {
+        val expected = shortArrayOf(0, 1200, -1200, 32767, -32768, 512)
+        val wav = buildWav(sampleRate = 16000, channels = 1, bitsPerSample = 16, audioFormat = 1, pcmSamples = expected)
+
+        val parsed = WavPcmParser.parse(wav)
+        assertNotNull(parsed)
+        assertEquals(16000, parsed!!.sampleRateHz)
+        assertArrayEquals(expected, parsed.monoSamples)
+    }
+
+    @Test
+    fun `wav parser downmixes stereo pcm16 to mono average`() {
+        val interleaved = shortArrayOf(1000, 3000, -2000, -4000, 100, -100)
+        val wav = buildWav(sampleRate = 24000, channels = 2, bitsPerSample = 16, audioFormat = 1, pcmSamples = interleaved)
+
+        val parsed = WavPcmParser.parse(wav)
+        assertNotNull(parsed)
+        assertEquals(24000, parsed!!.sampleRateHz)
+        assertArrayEquals(shortArrayOf(2000, -3000, 0), parsed.monoSamples)
+    }
+
+    @Test
+    fun `wav parser skips odd-sized extra metadata chunks before data`() {
+        val expected = shortArrayOf(400, 800, -400, -800)
+        val wav = buildWav(
+            sampleRate = 22050,
+            channels = 1,
+            bitsPerSample = 16,
+            audioFormat = 1,
+            pcmSamples = expected,
+            extraChunkBytes = byteArrayOf(0x01, 0x02, 0x03) // odd size -> padded to 4 bytes
+        )
+
+        val parsed = WavPcmParser.parse(wav)
+        assertNotNull(parsed)
+        assertEquals(22050, parsed!!.sampleRateHz)
+        assertArrayEquals(expected, parsed.monoSamples)
+    }
+
+    @Test
+    fun `wav parser rejects invalid truncated and non-pcm payloads`() {
+        assertNull(WavPcmParser.parse(ByteArray(0)))
+        assertNull(WavPcmParser.parse("NOT_A_WAV_FILE_HEADER_DATA".toByteArray()))
+        assertNull(WavPcmParser.parse(buildWav(16000, 1, 8, audioFormat = 1, pcmSamples = shortArrayOf(1, 2))))
+        assertNull(WavPcmParser.parse(buildWav(16000, 1, 16, audioFormat = 3, pcmSamples = shortArrayOf(1, 2))))
+        val truncated = buildWav(16000, 1, 16, 1, shortArrayOf(10, 20, 30, 40)).copyOf(20)
+        assertNull(WavPcmParser.parse(truncated))
+    }
+
+    @Test
+    fun `translated 24kHz wav flows cleanly through downsampler and peer protocol`() {
+        val sourceSamples = ShortArray(480) { i -> ((i * 50) % 10000 - 5000).toShort() } // 20ms @ 24kHz
+        val wav = buildWav(24000, 1, 16, 1, sourceSamples)
+
+        val parsed = WavPcmParser.parse(wav)!!
+        val downsampler = PcmDownsampler(parsed.sampleRateHz, MegaphonePeerProtocol.STREAM_SAMPLE_RATE_HZ)
+        val downsampled = ShortArray(parsed.monoSamples.size)
+        val dsCount = downsampler.process(parsed.monoSamples, parsed.monoSamples.size, downsampled)
+        assertTrue("Expected ~320 samples at 16kHz, got $dsCount", dsCount in 318..322)
+
+        val packetBytes = ByteArray(MegaphonePeerProtocol.HEADER_SIZE + dsCount * 2)
+        val encodedLen = MegaphonePeerProtocol.encodePcm16Into(
+            dest = packetBytes,
+            samples = downsampled,
+            sampleCount = dsCount,
+            sequence = 7,
+            isMuted = false
+        )
+        assertEquals(packetBytes.size, encodedLen)
+
+        val decodedPacket = MegaphonePeerProtocol.readNextPacket(ByteArrayInputStream(packetBytes))
+        assertNotNull(decodedPacket)
+        assertEquals(MegaphonePeerProtocol.TYPE_AUDIO_PCM16, decodedPacket!!.type)
+        assertEquals(7, decodedPacket.sequence)
+        assertFalse(decodedPacket.isMuted)
+
+        val recovered = ShortArray(dsCount)
+        val recoveredCount = MegaphonePeerProtocol.decodePcm16(
+            decodedPacket.payload,
+            decodedPacket.payloadLength,
+            recovered
+        )
+        assertEquals(dsCount, recoveredCount)
+        assertArrayEquals(downsampled.copyOf(dsCount), recovered)
+    }
+
+    @Test
+    fun `fake translator propagates errors and cancellation cleanly`() = runTest {
+        val source = TranslationLanguages.findByCode("en-US")
+        val target = TranslationLanguages.findByCode("es-ES")
+
+        val failingTranslator = object : VoiceTranslator {
+            override suspend fun translate(
+                text: String,
+                sourceLanguage: VoiceLanguage,
+                targetLanguage: VoiceLanguage
+            ): String = throw IllegalStateException("HTTP 403 App Check failed")
+        }
+
+        var caughtMessage: String? = null
+        try {
+            failingTranslator.translate("Hello", source, target)
+        } catch (e: IllegalStateException) {
+            caughtMessage = e.message
+        }
+        assertEquals("HTTP 403 App Check failed", caughtMessage)
+
+        val cancellingTranslator = object : VoiceTranslator {
+            override suspend fun translate(
+                text: String,
+                sourceLanguage: VoiceLanguage,
+                targetLanguage: VoiceLanguage
+            ): String = throw CancellationException("Cancelled")
+        }
+
+        var cancelled = false
+        try {
+            cancellingTranslator.translate("Hello", source, target)
+        } catch (_: CancellationException) {
+            cancelled = true
+        }
+        assertTrue(cancelled)
+    }
+
+    private fun buildWav(
+        sampleRate: Int,
+        channels: Int,
+        bitsPerSample: Int,
+        audioFormat: Int,
+        pcmSamples: ShortArray,
+        extraChunkBytes: ByteArray? = null
+    ): ByteArray {
+        val dataBytes = ByteBuffer.allocate(pcmSamples.size * 2)
+            .order(ByteOrder.LITTLE_ENDIAN)
+            .apply { pcmSamples.forEach { putShort(it) } }
+            .array()
+
+        val byteRate = sampleRate * channels * (bitsPerSample / 8)
+        val blockAlign = channels * (bitsPerSample / 8)
+
+        val out = ByteArrayOutputStream()
+        fun writeAscii(text: String) = out.write(text.toByteArray(Charsets.US_ASCII))
+        fun writeIntLE(v: Int) = out.write(
+            ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()
+        )
+        fun writeShortLE(v: Int) = out.write(
+            ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(v.toShort()).array()
+        )
+
+        val extraPaddedLen = if (extraChunkBytes != null) {
+            8 + extraChunkBytes.size + (extraChunkBytes.size and 1)
+        } else {
+            0
+        }
+        val riffChunkSize = 4 + (8 + 16) + extraPaddedLen + (8 + dataBytes.size)
+
+        writeAscii("RIFF")
+        writeIntLE(riffChunkSize)
+        writeAscii("WAVE")
+
+        writeAscii("fmt ")
+        writeIntLE(16)
+        writeShortLE(audioFormat)
+        writeShortLE(channels)
+        writeIntLE(sampleRate)
+        writeIntLE(byteRate)
+        writeShortLE(blockAlign)
+        writeShortLE(bitsPerSample)
+
+        if (extraChunkBytes != null) {
+            writeAscii("JUNK")
+            writeIntLE(extraChunkBytes.size)
+            out.write(extraChunkBytes)
+            if ((extraChunkBytes.size and 1) == 1) out.write(0)
+        }
+
+        writeAscii("data")
+        writeIntLE(dataBytes.size)
+        out.write(dataBytes)
+
+        return out.toByteArray()
+    }
+}

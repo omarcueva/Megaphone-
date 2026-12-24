@@ -4,6 +4,8 @@
 
     <!-- Real-time microphone capture -->
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+    <!-- Firebase AI Logic translation requests -->
+    <uses-permission android:name="android.permission.INTERNET" />
     <!-- Audio routing (Communication / SCO / Speaker) -->
     <uses-permission android:name="android.permission.MODIFY_AUDIO_SETTINGS" />
     <!-- Bluetooth audio device inspection, routing, and peer-to-peer streaming (Android 12+) -->
@@ -26,6 +28,15 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+
+    <queries>
+        <intent>
+            <action android:name="android.speech.RecognitionService" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
 
     <uses-feature
         android:name="android.hardware.microphone"

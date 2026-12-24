@@ -34,8 +34,10 @@ class MegaphoneService : Service() {
 
     private lateinit var router: BluetoothAudioRouter
     private lateinit var audioEngine: MegaphoneAudioEngine
+    private lateinit var translatorEngine: LiveVoiceTranslatorEngine
     private lateinit var preferences: MegaphonePreferences
     private var wakeLock: PowerManager.WakeLock? = null
+    private var serviceActive: Boolean = false
 
     override fun onCreate() {
         super.onCreate()
@@ -44,11 +46,40 @@ class MegaphoneService : Service() {
         router = BluetoothAudioRouter(applicationContext)
         router.startMonitoring()
         audioEngine = MegaphoneAudioEngine(applicationContext, router)
+        translatorEngine = LiveVoiceTranslatorEngine(applicationContext, router)
         preferences = MegaphonePreferences(applicationContext)
 
         serviceScope.launch {
             preferences.settingsFlow.collectLatest { settings ->
                 val currentMute = MegaphoneStateHolder.state.value.isMuted
+                val shouldTranslate = TranslationLanguages.isTranslationActive(
+                    settings.inputLanguageCode,
+                    settings.outputLanguageCode
+                )
+
+                MegaphoneStateHolder.update { current ->
+                    current.copy(
+                        translationState = current.translationState.copy(
+                            inputLanguageCode = settings.inputLanguageCode,
+                            outputLanguageCode = settings.outputLanguageCode
+                        )
+                    )
+                }
+
+                translatorEngine.updateLanguages(
+                    inputCode = settings.inputLanguageCode,
+                    outputCode = settings.outputLanguageCode
+                )
+                translatorEngine.updateMixControls(
+                    volume = settings.outputVolume,
+                    muted = currentMute
+                )
+                translatorEngine.updatePlayOnLocalOutput(settings.playOnLocalOutput)
+                translatorEngine.updateRoutingOptions(
+                    bluetoothEnabled = settings.bluetoothRouteEnabled,
+                    lowLatencySco = settings.lowLatencyScoMode
+                )
+
                 audioEngine.updateMixControls(
                     volume = settings.outputVolume,
                     gainDb = settings.inputGainDb,
@@ -60,6 +91,25 @@ class MegaphoneService : Service() {
                     lowLatencySco = settings.lowLatencyScoMode,
                     echoFilter = settings.echoFilterEnabled
                 )
+
+                // Hot-switch between direct low-latency PCM passthrough and AI voice translation if languages change while live
+                if (serviceActive) {
+                    if (shouldTranslate && audioEngine.isRunning()) {
+                        audioEngine.stop()
+                        if (!translatorEngine.start()) {
+                            stopBroadcast()
+                        } else {
+                            updateNotification()
+                        }
+                    } else if (!shouldTranslate && translatorEngine.isRunning()) {
+                        translatorEngine.stop()
+                        if (!audioEngine.start()) {
+                            stopBroadcast()
+                        } else {
+                            updateNotification()
+                        }
+                    }
+                }
             }
         }
 
@@ -71,7 +121,9 @@ class MegaphoneService : Service() {
                         it.isMuted,
                         it.routeState.activeOutputName,
                         it.connectedPeerCount,
-                        it.playOnLocalOutput
+                        it.playOnLocalOutput,
+                        it.translationState.inputLanguageCode,
+                        it.translationState.outputLanguageCode
                     )
                 }
                 .distinctUntilChanged()
@@ -89,17 +141,11 @@ class MegaphoneService : Service() {
             ACTION_STOP -> stopBroadcast()
             ACTION_TOGGLE_MUTE -> {
                 val nextMuted = !MegaphoneStateHolder.state.value.isMuted
-                val vol = MegaphoneStateHolder.state.value.outputVolume
-                val gain = MegaphoneStateHolder.state.value.inputGainDb
-                audioEngine.updateMixControls(vol, gain, nextMuted)
-                updateNotification()
+                applyMuteState(nextMuted)
             }
             ACTION_SET_MUTE -> {
                 val nextMuted = intent.getBooleanExtra(EXTRA_MUTED, false)
-                val vol = MegaphoneStateHolder.state.value.outputVolume
-                val gain = MegaphoneStateHolder.state.value.inputGainDb
-                audioEngine.updateMixControls(vol, gain, nextMuted)
-                updateNotification()
+                applyMuteState(nextMuted)
             }
             ACTION_REFRESH_ROUTE -> {
                 router.refreshDevices()
@@ -109,9 +155,20 @@ class MegaphoneService : Service() {
                     lowLatencySco = current.lowLatencyScoMode,
                     echoFilter = current.echoFilterEnabled
                 )
+                translatorEngine.updateRoutingOptions(
+                    bluetoothEnabled = current.routeState.bluetoothRouteEnabled,
+                    lowLatencySco = current.lowLatencyScoMode
+                )
             }
         }
         return START_NOT_STICKY
+    }
+
+    private fun applyMuteState(muted: Boolean) {
+        val current = MegaphoneStateHolder.state.value
+        audioEngine.updateMixControls(current.outputVolume, current.inputGainDb, muted)
+        translatorEngine.updateMixControls(current.outputVolume, muted)
+        updateNotification()
     }
 
     private fun startBroadcast() {
@@ -131,6 +188,7 @@ class MegaphoneService : Service() {
         }
 
         acquireWakeLock()
+        serviceActive = true
 
         val notification = buildNotification()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
@@ -144,7 +202,30 @@ class MegaphoneService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
 
-        val started = audioEngine.start()
+        val currentState = MegaphoneStateHolder.state.value
+        val useTranslation = currentState.translationState.isTranslationEnabled
+
+        val started = if (useTranslation) {
+            audioEngine.stop()
+            translatorEngine.updateLanguages(
+                inputCode = currentState.translationState.inputLanguageCode,
+                outputCode = currentState.translationState.outputLanguageCode
+            )
+            translatorEngine.updateMixControls(
+                volume = currentState.outputVolume,
+                muted = currentState.isMuted
+            )
+            translatorEngine.updatePlayOnLocalOutput(currentState.playOnLocalOutput)
+            translatorEngine.updateRoutingOptions(
+                bluetoothEnabled = currentState.routeState.bluetoothRouteEnabled,
+                lowLatencySco = currentState.lowLatencyScoMode
+            )
+            translatorEngine.start()
+        } else {
+            translatorEngine.stop()
+            audioEngine.start()
+        }
+
         if (!started) {
             stopBroadcast()
         } else {
@@ -153,7 +234,9 @@ class MegaphoneService : Service() {
     }
 
     private fun stopBroadcast() {
+        serviceActive = false
         audioEngine.stop()
+        translatorEngine.stop()
         releaseWakeLock()
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -232,10 +315,15 @@ class MegaphoneService : Service() {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val title = if (state.isMuted) {
-            getString(R.string.notification_title_muted)
-        } else {
-            getString(R.string.notification_title_live)
+        val trState = state.translationState
+        val title = when {
+            state.isMuted -> getString(R.string.notification_title_muted)
+            trState.isTranslationEnabled -> getString(
+                R.string.notification_title_translating_fmt,
+                trState.inputLanguage.shortBadge,
+                trState.outputLanguage.shortBadge
+            )
+            else -> getString(R.string.notification_title_live)
         }
         val destinationSummary = when {
             state.connectedPeerCount > 0 && state.playOnLocalOutput ->
@@ -266,7 +354,9 @@ class MegaphoneService : Service() {
     }
 
     override fun onDestroy() {
+        serviceActive = false
         audioEngine.stop()
+        translatorEngine.release()
         router.stopMonitoring()
         releaseWakeLock()
         serviceScope.cancel()

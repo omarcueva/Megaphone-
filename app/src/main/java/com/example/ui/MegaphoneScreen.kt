@@ -69,6 +69,7 @@ import com.example.ui.components.BluetoothRouteBar
 import com.example.ui.components.GainAndVolumeConsole
 import com.example.ui.components.PeerDevicesCard
 import com.example.ui.components.ReceiverConsoleView
+import com.example.ui.components.VoiceLanguageCard
 import com.example.ui.components.VuVisualizerRing
 import com.example.ui.theme.AlertCrimson
 import com.example.ui.theme.BluetoothAzure
@@ -83,6 +84,9 @@ fun MegaphoneScreen(
     onToggleMute: () -> Unit,
     onVolumeChange: (Float) -> Unit,
     onGainDbChange: (Float) -> Unit,
+    onInputLanguageChange: (String) -> Unit,
+    onOutputLanguageChange: (String) -> Unit,
+    onSwapLanguages: () -> Unit,
     onToggleBluetoothRoute: (Boolean) -> Unit,
     onTogglePlayLocalOutput: (Boolean) -> Unit,
     onToggleLowLatencySco: (Boolean) -> Unit,
@@ -292,6 +296,14 @@ fun MegaphoneScreen(
                                         onOpenBluetoothSettings = openBtSettings,
                                         onRequestBluetoothPermission = requestBtPermissions
                                     )
+                                    VoiceLanguageCard(
+                                        translationState = engine.translationState,
+                                        isBroadcasting = engine.isBroadcasting,
+                                        isMuted = engine.isMuted,
+                                        onSelectInputLanguage = onInputLanguageChange,
+                                        onSelectOutputLanguage = onOutputLanguageChange,
+                                        onSwapLanguages = onSwapLanguages
+                                    )
                                     PeerDevicesCard(
                                         peers = engine.peerDevices,
                                         connectedCount = engine.connectedPeerCount,
@@ -342,6 +354,15 @@ fun MegaphoneScreen(
                                 onToggleLowLatencySco = onToggleLowLatencySco,
                                 onOpenBluetoothSettings = openBtSettings,
                                 onRequestBluetoothPermission = requestBtPermissions
+                            )
+
+                            VoiceLanguageCard(
+                                translationState = engine.translationState,
+                                isBroadcasting = engine.isBroadcasting,
+                                isMuted = engine.isMuted,
+                                onSelectInputLanguage = onInputLanguageChange,
+                                onSelectOutputLanguage = onOutputLanguageChange,
+                                onSwapLanguages = onSwapLanguages
                             )
 
                             PeerDevicesCard(

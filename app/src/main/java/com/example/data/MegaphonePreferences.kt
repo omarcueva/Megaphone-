@@ -6,7 +6,9 @@ import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.edit
 import androidx.datastore.preferences.core.floatPreferencesKey
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.preferencesDataStore
+import com.example.audio.TranslationLanguages
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 
@@ -22,7 +24,9 @@ data class MegaphoneUserSettings(
     val lowLatencyScoMode: Boolean = false,
     val echoFilterEnabled: Boolean = false,
     val playOnLocalOutput: Boolean = true,
-    val receiverVolume: Float = 0.90f
+    val receiverVolume: Float = 0.90f,
+    val inputLanguageCode: String = TranslationLanguages.DEFAULT_CODE,
+    val outputLanguageCode: String = TranslationLanguages.DEFAULT_CODE
 )
 
 class MegaphonePreferences(private val context: Context) {
@@ -36,6 +40,8 @@ class MegaphonePreferences(private val context: Context) {
         val ECHO_FILTER_V4 = booleanPreferencesKey("echo_filter_v4")
         val PLAY_ON_LOCAL_OUTPUT = booleanPreferencesKey("play_on_local_output")
         val RECEIVER_VOLUME = floatPreferencesKey("receiver_volume")
+        val INPUT_LANGUAGE_CODE = stringPreferencesKey("input_language_code")
+        val OUTPUT_LANGUAGE_CODE = stringPreferencesKey("output_language_code")
     }
 
     val settingsFlow: Flow<MegaphoneUserSettings> = context.megaphoneDataStore.data.map { prefs ->
@@ -47,7 +53,9 @@ class MegaphonePreferences(private val context: Context) {
             lowLatencyScoMode = prefs[Keys.LOW_LATENCY_SCO_V4] ?: false,
             echoFilterEnabled = prefs[Keys.ECHO_FILTER_V4] ?: false,
             playOnLocalOutput = prefs[Keys.PLAY_ON_LOCAL_OUTPUT] ?: true,
-            receiverVolume = (prefs[Keys.RECEIVER_VOLUME] ?: 0.90f).coerceIn(0f, 1f)
+            receiverVolume = (prefs[Keys.RECEIVER_VOLUME] ?: 0.90f).coerceIn(0f, 1f),
+            inputLanguageCode = prefs[Keys.INPUT_LANGUAGE_CODE] ?: TranslationLanguages.DEFAULT_CODE,
+            outputLanguageCode = prefs[Keys.OUTPUT_LANGUAGE_CODE] ?: TranslationLanguages.DEFAULT_CODE
         )
     }
 
@@ -81,5 +89,24 @@ class MegaphonePreferences(private val context: Context) {
 
     suspend fun setReceiverVolume(volume: Float) {
         context.megaphoneDataStore.edit { it[Keys.RECEIVER_VOLUME] = volume.coerceIn(0f, 1f) }
+    }
+
+    suspend fun setInputLanguageCode(code: String) {
+        val resolved = TranslationLanguages.findByCode(code).code
+        context.megaphoneDataStore.edit { it[Keys.INPUT_LANGUAGE_CODE] = resolved }
+    }
+
+    suspend fun setOutputLanguageCode(code: String) {
+        val resolved = TranslationLanguages.findByCode(code).code
+        context.megaphoneDataStore.edit { it[Keys.OUTPUT_LANGUAGE_CODE] = resolved }
+    }
+
+    suspend fun setLanguages(inputCode: String, outputCode: String) {
+        val resolvedIn = TranslationLanguages.findByCode(inputCode).code
+        val resolvedOut = TranslationLanguages.findByCode(outputCode).code
+        context.megaphoneDataStore.edit {
+            it[Keys.INPUT_LANGUAGE_CODE] = resolvedIn
+            it[Keys.OUTPUT_LANGUAGE_CODE] = resolvedOut
+        }
     }
 }

@@ -81,6 +81,7 @@ data class MegaphoneEngineState(
     val connectedPeerCount: Int = 0,
     val receiverState: ReceiverState = ReceiverState(),
     val routeState: AudioRouteState = AudioRouteState(),
+    val translationState: TranslationState = TranslationState(),
     val errorMessage: String? = null
 )
 
