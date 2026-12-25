@@ -287,6 +287,72 @@ class TranslationSupportTest {
         assertEquals(16000, emitted[0].size)
     }
 
+    @Test
+    fun `mlkit language mapper supports every language in TranslationLanguages`() {
+        TranslationLanguages.supported.forEach { lang ->
+            val mapped = MlKitLanguageMapper.toMlKitCode(lang.code)
+            assertNotNull("Expected ML Kit code for ${lang.code} (${lang.englishName})", mapped)
+            assertTrue("Expected non-blank ML Kit code for ${lang.code}", mapped!!.isNotBlank())
+        }
+    }
+
+    @Test
+    fun `clause segmenter emits on punctuation without duplicating on later partials`() {
+        val segmenter = IncrementalClauseSegmenter()
+        assertTrue(segmenter.onPartial("Hola", "es-ES").isEmpty())
+        assertTrue(segmenter.onPartial("Hola cómo estás", "es-ES").isEmpty())
+
+        val firstEmit = segmenter.onPartial("Hola cómo estás hoy?", "es-ES")
+        assertEquals(listOf("Hola cómo estás hoy?"), firstEmit)
+
+        // Subsequent partial repeats earlier words (with minor accent revision) and continues
+        val secondPartial = segmenter.onPartial("Hola como estás hoy estoy muy bien", "es-ES")
+        assertTrue(secondPartial.isEmpty())
+
+        val finalEmit = segmenter.onFinal("Hola como estás hoy estoy muy bien gracias", "es-ES")
+        assertEquals(listOf("estoy muy bien gracias"), finalEmit)
+    }
+
+    @Test
+    fun `clause segmenter splits long nonstop speech with lookahead word`() {
+        val segmenter = IncrementalClauseSegmenter(minWordsForBreak = 5)
+        val emitted = segmenter.onPartial("one two three four five six seven", "en-US")
+        assertEquals(listOf("one two three four five"), emitted)
+
+        val tail = segmenter.onFinal("one two three four five six seven eight", "en-US")
+        assertEquals(listOf("six seven eight"), tail)
+    }
+
+    @Test
+    fun `clause segmenter falls back to last partial when final text is blank`() {
+        val segmenter = IncrementalClauseSegmenter()
+        segmenter.onPartial("Good morning everyone", "en-US")
+        val tail = segmenter.onFinal("", "en-US")
+        assertEquals(listOf("Good morning everyone"), tail)
+    }
+
+    @Test
+    fun `clause segmenter handles CJK punctuation and nonstop character count`() {
+        val segmenter = IncrementalClauseSegmenter(minCharsForCjkBreak = 6, minCharsForCjkPunctuation = 2)
+        val first = segmenter.onPartial("こんにちは。", "ja-JP")
+        assertEquals(listOf("こんにちは。"), first)
+
+        val second = segmenter.onPartial("こんにちは。今日はとてもいい天気ですね本当に", "ja-JP")
+        assertEquals(listOf("今日はとても", "いい天気です"), second)
+
+        val tail = segmenter.onFinal("こんにちは。今日はとてもいい天気ですね本当に", "ja-JP")
+        assertEquals(listOf("ね本当に"), tail)
+    }
+
+    @Test
+    fun `clause segmenter ignores lone punctuation and shorter ASR resets`() {
+        val segmenter = IncrementalClauseSegmenter()
+        assertEquals(listOf("Hello there,"), segmenter.onPartial("Hello there,", "en-US"))
+        // Sudden shorter reset should not duplicate already emitted words
+        assertTrue(segmenter.onPartial("Hello", "en-US").isEmpty())
+        assertTrue(segmenter.onFinal("...", "en-US").isEmpty())
+    }
+
     private fun buildWav(
         sampleRate: Int,
         channels: Int,

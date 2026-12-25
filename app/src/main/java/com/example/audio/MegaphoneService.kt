@@ -34,7 +34,7 @@ class MegaphoneService : Service() {
 
     private lateinit var router: BluetoothAudioRouter
     private lateinit var audioEngine: MegaphoneAudioEngine
-    private lateinit var translatorEngine: LiveVoiceTranslatorEngine
+    private lateinit var translatorEngine: OnDeviceLiveTranslatorEngine
     private lateinit var preferences: MegaphonePreferences
     private var wakeLock: PowerManager.WakeLock? = null
     private var serviceActive: Boolean = false
@@ -46,7 +46,7 @@ class MegaphoneService : Service() {
         router = BluetoothAudioRouter(applicationContext)
         router.startMonitoring()
         audioEngine = MegaphoneAudioEngine(applicationContext, router)
-        translatorEngine = LiveVoiceTranslatorEngine(applicationContext, router)
+        translatorEngine = OnDeviceLiveTranslatorEngine(applicationContext, router)
         preferences = MegaphonePreferences(applicationContext)
 
         serviceScope.launch {

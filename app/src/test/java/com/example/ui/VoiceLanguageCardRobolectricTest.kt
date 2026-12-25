@@ -105,6 +105,6 @@ class VoiceLanguageCardRobolectricTest {
             }
         }
         composeTestRule.waitForIdle()
-        composeTestRule.onNodeWithText("Connecting…").assertIsDisplayed()
+        composeTestRule.onNodeWithText("Preparing…").assertIsDisplayed()
     }
 }

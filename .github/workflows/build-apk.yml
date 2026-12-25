@@ -53,8 +53,7 @@ jobs:
             printf '%s' "$GOOGLE_SERVICES_JSON" > app/google-services.json
           fi
           if [ ! -f app/google-services.json ]; then
-            echo "::error::Missing app/google-services.json. Commit app/google-services.json to this repo or add it as the GOOGLE_SERVICES_JSON GitHub Actions secret so Firebase AI Logic voice translation works."
-            exit 1
+            echo "::warning::app/google-services.json is missing; continuing build since live voice translation runs on-device with ML Kit."
           fi
           if [ -n "$RECAPTCHA_SITE_KEY" ]; then
             CLEAN_SITE_KEY="$(printf '%s' "$RECAPTCHA_SITE_KEY" | tr -d '[:space:]"'\''')"
@@ -66,8 +65,7 @@ jobs:
           EOF
           fi
           if [ ! -f app/src/main/res/values/firebase_applet_config.xml ] || grep -q "recaptcha-site-key-pending-publish" app/src/main/res/values/firebase_applet_config.xml; then
-            echo "::error::Missing or placeholder app/src/main/res/values/firebase_applet_config.xml. Add RECAPTCHA_SITE_KEY as a GitHub Actions secret so sideloaded debug APKs pass Firebase App Check attestation."
-            exit 1
+            echo "::warning::firebase_applet_config.xml is missing or placeholder; continuing build since live voice translation runs on-device with ML Kit."
           fi
 
       - name: Set up Gradle
