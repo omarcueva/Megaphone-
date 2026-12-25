@@ -146,6 +146,44 @@ data class PcmWavAudio(
 object WavPcmParser {
     private const val RIFF_HEADER_BYTES = 12
     private const val AUDIO_FORMAT_PCM = 1
+    private const val AUDIO_FORMAT_IEEE_FLOAT = 3
+    private const val AUDIO_FORMAT_EXTENSIBLE = 0xFFFE
+
+    fun describeHeader(wavBytes: ByteArray): String {
+        if (wavBytes.size < RIFF_HEADER_BYTES + 8) return "size=${wavBytes.size}"
+        if (!matchesAscii(wavBytes, 0, "RIFF") || !matchesAscii(wavBytes, 8, "WAVE")) {
+            return "non-RIFF size=${wavBytes.size}"
+        }
+        var offset = RIFF_HEADER_BYTES
+        var audioFormat = -1
+        var numChannels = 0
+        var sampleRateHz = 0
+        var bitsPerSample = 0
+        var dataSize = -1
+        while (offset + 8 <= wavBytes.size) {
+            val rawChunkSize = readIntLE(wavBytes, offset + 4).toLong() and 0xFFFFFFFFL
+            val payloadStart = offset + 8
+            val available = (wavBytes.size - payloadStart).toLong()
+            if (available < 0) break
+            when {
+                matchesAscii(wavBytes, offset, "fmt ") && available >= 16 -> {
+                    audioFormat = readShortLE(wavBytes, payloadStart)
+                    numChannels = readShortLE(wavBytes, payloadStart + 2)
+                    sampleRateHz = readIntLE(wavBytes, payloadStart + 4)
+                    bitsPerSample = readShortLE(wavBytes, payloadStart + 14)
+                }
+                matchesAscii(wavBytes, offset, "data") -> {
+                    dataSize = min(rawChunkSize, available).toInt()
+                    break
+                }
+            }
+            val padded = rawChunkSize + (rawChunkSize and 1L)
+            val next = payloadStart + padded
+            if (next <= offset || next > wavBytes.size) break
+            offset = next.toInt()
+        }
+        return "fmt=$audioFormat ch=$numChannels rate=$sampleRateHz bits=$bitsPerSample data=$dataSize size=${wavBytes.size}"
+    }
 
     fun parse(wavBytes: ByteArray): PcmWavAudio? {
         if (wavBytes.size < RIFF_HEADER_BYTES + 8) return null
@@ -155,6 +193,7 @@ object WavPcmParser {
 
         var offset = RIFF_HEADER_BYTES
         var audioFormat = -1
+        var effectiveFormat = -1
         var numChannels = 0
         var sampleRateHz = 0
         var bitsPerSample = 0
@@ -162,63 +201,76 @@ object WavPcmParser {
         var dataSize = -1
 
         while (offset + 8 <= wavBytes.size) {
-            val chunkSize = readIntLE(wavBytes, offset + 4)
-            if (chunkSize < 0) return null
+            val rawChunkSize = readIntLE(wavBytes, offset + 4).toLong() and 0xFFFFFFFFL
             val payloadStart = offset + 8
-            val available = wavBytes.size - payloadStart
+            val available = (wavBytes.size - payloadStart).toLong()
             if (available < 0) return null
 
             when {
                 matchesAscii(wavBytes, offset, "fmt ") -> {
-                    if (chunkSize < 16 || available < 16) return null
+                    if (rawChunkSize < 16L || available < 16L) return null
                     audioFormat = readShortLE(wavBytes, payloadStart)
+                    effectiveFormat = audioFormat
                     numChannels = readShortLE(wavBytes, payloadStart + 2)
                     sampleRateHz = readIntLE(wavBytes, payloadStart + 4)
                     bitsPerSample = readShortLE(wavBytes, payloadStart + 14)
+                    if (audioFormat == AUDIO_FORMAT_EXTENSIBLE && rawChunkSize >= 26L && available >= 26L) {
+                        // SubFormat GUID starts at offset +24 inside the fmt payload; first 2 bytes are format tag.
+                        effectiveFormat = readShortLE(wavBytes, payloadStart + 24)
+                    }
                 }
                 matchesAscii(wavBytes, offset, "data") -> {
                     dataOffset = payloadStart
-                    dataSize = min(chunkSize, available)
+                    // Handle streaming/placeholder data chunk sizes (0 or 0xFFFFFFFF) by reading all remaining bytes.
+                    dataSize = if (rawChunkSize == 0L || rawChunkSize == 0xFFFFFFFFL) {
+                        available.toInt()
+                    } else {
+                        min(rawChunkSize, available).toInt()
+                    }
+                    break
                 }
             }
 
             // WAV chunks are padded to an even byte boundary.
-            val paddedSize = chunkSize.toLong() + (chunkSize and 1)
+            val paddedSize = rawChunkSize + (rawChunkSize and 1L)
             val nextOffset = payloadStart.toLong() + paddedSize
             if (nextOffset > wavBytes.size || nextOffset <= offset) break
             offset = nextOffset.toInt()
         }
 
-        if (audioFormat != AUDIO_FORMAT_PCM ||
-            bitsPerSample != 16 ||
-            numChannels !in 1..8 ||
-            sampleRateHz !in 8000..96000 ||
-            dataOffset < 0 ||
-            dataSize < numChannels * 2
-        ) {
+        if (numChannels !in 1..8 || sampleRateHz !in 8000..96000 || dataOffset < 0 || dataSize <= 0) {
             return null
         }
 
-        val frameSizeBytes = numChannels * 2
-        val frameCount = dataSize / frameSizeBytes
-        if (frameCount <= 0) return null
-
-        val mono = ShortArray(frameCount)
-        var pos = dataOffset
-        for (frame in 0 until frameCount) {
-            if (numChannels == 1) {
-                mono[frame] = readSignedShortLE(wavBytes, pos)
-                pos += 2
-            } else {
-                var sum = 0
-                for (ch in 0 until numChannels) {
-                    sum += readSignedShortLE(wavBytes, pos).toInt()
-                    pos += 2
-                }
-                mono[frame] = (sum / numChannels).coerceIn(-32768, 32767).toShort()
+        val payloadBytes = wavBytes.copyOfRange(dataOffset, dataOffset + dataSize)
+        return when (effectiveFormat) {
+            AUDIO_FORMAT_PCM -> when (bitsPerSample) {
+                16 -> TtsAudioDecoder.decodeRawStream(
+                    payloadBytes,
+                    sampleRateHz,
+                    TtsAudioDecoder.ENCODING_PCM_16BIT,
+                    numChannels
+                )
+                8 -> TtsAudioDecoder.decodeRawStream(
+                    payloadBytes,
+                    sampleRateHz,
+                    TtsAudioDecoder.ENCODING_PCM_8BIT,
+                    numChannels
+                )
+                else -> null
             }
+            AUDIO_FORMAT_IEEE_FLOAT -> if (bitsPerSample == 32) {
+                TtsAudioDecoder.decodeRawStream(
+                    payloadBytes,
+                    sampleRateHz,
+                    TtsAudioDecoder.ENCODING_PCM_FLOAT,
+                    numChannels
+                )
+            } else {
+                null
+            }
+            else -> null
         }
-        return PcmWavAudio(sampleRateHz = sampleRateHz, monoSamples = mono)
     }
 
     private fun matchesAscii(bytes: ByteArray, offset: Int, text: String): Boolean {
@@ -233,10 +285,6 @@ object WavPcmParser {
         val b0 = bytes[offset].toInt() and 0xFF
         val b1 = bytes[offset + 1].toInt() and 0xFF
         return b0 or (b1 shl 8)
-    }
-
-    private fun readSignedShortLE(bytes: ByteArray, offset: Int): Short {
-        return readShortLE(bytes, offset).toShort()
     }
 
     private fun readIntLE(bytes: ByteArray, offset: Int): Int {

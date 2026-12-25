@@ -24,10 +24,14 @@ import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
 import java.util.UUID
@@ -37,8 +41,11 @@ import kotlin.coroutines.resume
 import kotlin.math.max
 
 private const val TAG = "OnDeviceLiveTranslator"
-private const val TTS_INIT_TIMEOUT_MS = 6_000L
-private const val TTS_SYNTH_TIMEOUT_MS = 8_000L
+private const val GOOGLE_TTS_ENGINE = "com.google.android.tts"
+private const val TTS_INIT_TIMEOUT_MS = 10_000L
+private const val TTS_SYNTH_TIMEOUT_MS = 10_000L
+private const val TTS_FILE_FLUSH_RETRY_MS = 50L
+private const val MAX_RAW_TTS_BYTES = 16 * 1024 * 1024
 private const val LOCAL_ECHO_COOLDOWN_MS = 350L
 private const val SILENCE_REARM_DELAY_MS = 160L
 private const val BUSY_RECREATE_DELAY_MS = 500L
@@ -121,6 +128,8 @@ class OnDeviceLiveTranslatorEngine(
     private var speechRecognizer: SpeechRecognizer? = null
     private var rearmRunnable: Runnable? = null
 
+    private val ttsInitMutex = Mutex()
+
     @Volatile
     private var tts: TextToSpeech? = null
 
@@ -129,6 +138,12 @@ class OnDeviceLiveTranslatorEngine(
 
     @Volatile
     private var configuredTtsCode: String? = null
+
+    @Volatile
+    private var activeTtsEngineName: String? = null
+
+    @Volatile
+    private var lastTtsInitError: String? = null
 
     @Volatile
     private var preferOfflineRecognition: Boolean = false
@@ -179,6 +194,7 @@ class OnDeviceLiveTranslatorEngine(
                 segmenter.reset()
                 drainPhraseQueue()
                 cancelListeningOnMain()
+                mainHandler.post { runCatching { tts?.stop() } }
             } else {
                 scheduleListening(delayMs = 100L, recreate = false, gen = sessionGeneration.get())
             }
@@ -307,6 +323,7 @@ class OnDeviceLiveTranslatorEngine(
             tts = null
             ttsReady = false
             configuredTtsCode = null
+            activeTtsEngineName = null
         }
         engineScope.cancel()
     }
@@ -334,19 +351,19 @@ class OnDeviceLiveTranslatorEngine(
                     translator.prepare(sourceLang, targetLang)
                 }
                 val ttsJob = launch {
-                    ensureTtsReady(targetLang)
+                    ensureTtsReady(targetLang, gen)
                 }
                 modelJob.join()
                 ttsJob.join()
 
                 if (!isSessionActive(gen)) return@launch
 
-                MegaphoneStateHolder.update {
-                    it.copy(
+                MegaphoneStateHolder.update { state ->
+                    state.copy(
                         errorMessage = null,
-                        translationState = it.translationState.copy(
+                        translationState = state.translationState.copy(
                             phase = if (isMuted) TranslationPhase.IDLE else TranslationPhase.LISTENING,
-                            statusNote = null,
+                            statusNote = if (ttsReady || isMuted) null else state.translationState.statusNote,
                             errorMessage = null
                         )
                     )
@@ -659,46 +676,141 @@ class OnDeviceLiveTranslatorEngine(
         }
     }
 
-    private suspend fun ensureTtsReady(targetLang: VoiceLanguage): Boolean {
-        if (ttsReady && tts != null) {
-            configureTtsLanguage(targetLang)
-            return true
+    private data class TtsSynthOutcome(
+        val completed: Boolean,
+        val errorCode: Int?,
+        val stopped: Boolean
+    )
+
+    private data class TtsInitAttempt(
+        val engine: TextToSpeech,
+        val status: Int
+    )
+
+    private fun resolveCandidateTtsEngines(): List<String?> {
+        val candidates = LinkedHashSet<String?>()
+        candidates.add(null) // system default engine first
+        candidates.add(GOOGLE_TTS_ENGINE)
+        runCatching {
+            val intent = Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE)
+            val resolved = context.packageManager.queryIntentServices(intent, 0)
+            for (info in resolved) {
+                val pkg = info.serviceInfo?.packageName
+                if (!pkg.isNullOrBlank()) {
+                    candidates.add(pkg)
+                }
+            }
         }
-        val ready = withTimeoutOrNull(TTS_INIT_TIMEOUT_MS) {
+        return candidates.toList()
+    }
+
+    private suspend fun initTtsCandidate(enginePackage: String?): TtsInitAttempt? {
+        val appContext = context.applicationContext
+        var createdEngine: TextToSpeech? = null
+        val attempt = withTimeoutOrNull(TTS_INIT_TIMEOUT_MS) {
             withContext(Dispatchers.Main) {
-                suspendCancellableCoroutine { cont ->
+                suspendCancellableCoroutine<TtsInitAttempt?> { cont ->
                     val resumed = AtomicBoolean(false)
-                    val engine = TextToSpeech(context) { status ->
-                        val ok = status == TextToSpeech.SUCCESS
-                        ttsReady = ok
-                        if (resumed.compareAndSet(false, true)) {
-                            cont.resume(ok)
+                    val listener = TextToSpeech.OnInitListener { status ->
+                        val initialized = createdEngine
+                        if (initialized != null && resumed.compareAndSet(false, true)) {
+                            cont.resume(TtsInitAttempt(initialized, status))
                         }
                     }
-                    tts = engine
+                    val engine = try {
+                        if (enginePackage == null) {
+                            TextToSpeech(appContext, listener)
+                        } else {
+                            TextToSpeech(appContext, listener, enginePackage)
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "Failed creating TTS engine=${enginePackage ?: "default"}", e)
+                        if (resumed.compareAndSet(false, true)) {
+                            cont.resume(null)
+                        }
+                        return@suspendCancellableCoroutine
+                    }
+                    createdEngine = engine
                     cont.invokeOnCancellation {
-                        if (!ttsReady) {
-                            runCatching { engine.shutdown() }
+                        if (resumed.compareAndSet(false, true)) {
+                            mainHandler.post { runCatching { engine.shutdown() } }
                         }
                     }
                 }
             }
-        } ?: false
-
-        if (!ready) {
-            Log.e(TAG, "TextToSpeech failed to initialize")
-            MegaphoneStateHolder.update {
-                it.copy(
-                    translationState = it.translationState.copy(
-                        statusNote = context.getString(R.string.translation_tts_unavailable)
-                    )
-                )
-            }
-            return false
         }
+        if (attempt == null) {
+            val orphaned = createdEngine
+            if (orphaned != null) {
+                withContext(Dispatchers.Main) {
+                    runCatching { orphaned.shutdown() }
+                }
+            }
+        }
+        return attempt
+    }
 
-        configureTtsLanguage(targetLang)
-        return true
+    private suspend fun ensureTtsReady(targetLang: VoiceLanguage, gen: Long): Boolean {
+        return ttsInitMutex.withLock {
+            if (ttsReady && tts != null) {
+                configureTtsLanguage(targetLang)
+                return@withLock true
+            }
+            if (!isSessionActive(gen)) return@withLock false
+
+            val existing = tts
+            if (existing != null) {
+                withContext(Dispatchers.Main) {
+                    runCatching { existing.shutdown() }
+                }
+                tts = null
+                ttsReady = false
+                configuredTtsCode = null
+                activeTtsEngineName = null
+            }
+
+            val failures = mutableListOf<String>()
+            for (candidate in resolveCandidateTtsEngines()) {
+                if (!isSessionActive(gen)) return@withLock false
+                val label = candidate ?: "default"
+                val attempt = initTtsCandidate(candidate)
+                if (attempt != null && attempt.status == TextToSpeech.SUCCESS) {
+                    tts = attempt.engine
+                    ttsReady = true
+                    configuredTtsCode = null
+                    activeTtsEngineName = runCatching { attempt.engine.defaultEngine }.getOrNull()
+                        ?.takeIf { it.isNotBlank() }
+                        ?: label
+                    lastTtsInitError = null
+                    Log.i(TAG, "TextToSpeech initialized using engine=$activeTtsEngineName (candidate=$label)")
+                    configureTtsLanguage(targetLang)
+                    return@withLock true
+                }
+
+                if (attempt != null) {
+                    failures.add("$label:status=${attempt.status}")
+                    withContext(Dispatchers.Main) {
+                        runCatching { attempt.engine.shutdown() }
+                    }
+                } else {
+                    failures.add("$label:timeout")
+                }
+            }
+
+            val errorSummary = failures.joinToString(", ").ifBlank { "no engine" }
+            lastTtsInitError = errorSummary
+            Log.e(TAG, "TextToSpeech failed to initialize across candidates ($errorSummary)")
+            if (isSessionActive(gen) && !isMuted) {
+                MegaphoneStateHolder.update {
+                    it.copy(
+                        translationState = it.translationState.copy(
+                            statusNote = "TTS init failed ($errorSummary)"
+                        )
+                    )
+                }
+            }
+            false
+        }
     }
 
     private suspend fun configureTtsLanguage(targetLang: VoiceLanguage) {
@@ -714,15 +826,17 @@ class OnDeviceLiveTranslatorEngine(
             res
         }
         if (result == TextToSpeech.LANG_MISSING_DATA || result == TextToSpeech.LANG_NOT_SUPPORTED) {
-            MegaphoneStateHolder.update {
-                it.copy(
-                    translationState = it.translationState.copy(
-                        statusNote = context.getString(
-                            R.string.translation_tts_lang_missing_fmt,
-                            targetLang.englishName
+            if (!isMuted && running.get()) {
+                MegaphoneStateHolder.update {
+                    it.copy(
+                        translationState = it.translationState.copy(
+                            statusNote = context.getString(
+                                R.string.translation_tts_lang_missing_fmt,
+                                targetLang.englishName
+                            )
                         )
                     )
-                )
+                }
             }
         } else {
             configuredTtsCode = targetLang.code
@@ -730,82 +844,277 @@ class OnDeviceLiveTranslatorEngine(
     }
 
     private suspend fun synthesizeAndEnqueue(text: String, targetLang: VoiceLanguage, gen: Long) {
-        if (!ensureTtsReady(targetLang) || !isSessionActive(gen) || isMuted) {
+        if (!isSessionActive(gen) || isMuted) {
             resetToListeningIfIdle()
             return
         }
-        val engine = tts ?: return
+        if (!ensureTtsReady(targetLang, gen) || !isSessionActive(gen) || isMuted) {
+            resetToListeningIfIdle()
+            return
+        }
+        val engine = tts ?: run {
+            resetToListeningIfIdle()
+            return
+        }
         val utteranceId = "lingote_ondevice_${UUID.randomUUID()}"
         val tempWav = File(context.cacheDir, "$utteranceId.wav")
+        runCatching { tempWav.parentFile?.mkdirs() }
 
-        val synthesized = withTimeoutOrNull(TTS_SYNTH_TIMEOUT_MS) {
-            suspendCancellableCoroutine { cont ->
-                val resumed = AtomicBoolean(false)
-                engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-                    override fun onStart(id: String?) {}
-                    override fun onDone(id: String?) {
-                        if (id == utteranceId && resumed.compareAndSet(false, true)) {
-                            cont.resume(true)
-                        }
-                    }
-                    @Deprecated("Deprecated in Java")
-                    override fun onError(id: String?) {
-                        if (id == utteranceId && resumed.compareAndSet(false, true)) {
-                            cont.resume(false)
-                        }
-                    }
-                    override fun onError(id: String?, errorCode: Int) {
-                        if (id == utteranceId && resumed.compareAndSet(false, true)) {
-                            cont.resume(false)
-                        }
-                    }
-                    override fun onStop(id: String?, interrupted: Boolean) {
-                        if (id == utteranceId && resumed.compareAndSet(false, true)) {
-                            cont.resume(false)
-                        }
-                    }
-                })
+        val rawLock = Any()
+        val rawStream = ByteArrayOutputStream()
+        var rawSampleRateHz = 0
+        var rawAudioFormat = 0
+        var rawChannelCount = 0
+        var rawOverflow = false
 
-                val params = Bundle().apply {
-                    putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
-                }
-                val enqueue = runCatching {
-                    engine.synthesizeToFile(text, params, tempWav, utteranceId)
-                }.getOrDefault(TextToSpeech.ERROR)
-                if (enqueue != TextToSpeech.SUCCESS && resumed.compareAndSet(false, true)) {
-                    cont.resume(false)
-                }
+        val outcome: TtsSynthOutcome? = try {
+            withTimeoutOrNull(TTS_SYNTH_TIMEOUT_MS) {
+                withContext(Dispatchers.Main) {
+                    suspendCancellableCoroutine<TtsSynthOutcome> { cont ->
+                        val resumed = AtomicBoolean(false)
+                        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(id: String?) {}
 
-                cont.invokeOnCancellation {
-                    runCatching { engine.stop() }
-                    runCatching { tempWav.delete() }
+                            override fun onBeginSynthesis(
+                                id: String?,
+                                sampleRateInHz: Int,
+                                audioFormat: Int,
+                                channelCount: Int
+                            ) {
+                                if (id != utteranceId) return
+                                synchronized(rawLock) {
+                                    rawSampleRateHz = sampleRateInHz
+                                    rawAudioFormat = audioFormat
+                                    rawChannelCount = channelCount
+                                    rawStream.reset()
+                                    rawOverflow = false
+                                }
+                            }
+
+                            override fun onAudioAvailable(id: String?, audio: ByteArray?) {
+                                if (id != utteranceId || audio == null || audio.isEmpty()) return
+                                synchronized(rawLock) {
+                                    if (!rawOverflow && rawStream.size() + audio.size <= MAX_RAW_TTS_BYTES) {
+                                        rawStream.write(audio)
+                                    } else {
+                                        rawOverflow = true
+                                    }
+                                }
+                            }
+
+                            override fun onDone(id: String?) {
+                                if (id == utteranceId && resumed.compareAndSet(false, true)) {
+                                    cont.resume(TtsSynthOutcome(completed = true, errorCode = null, stopped = false))
+                                }
+                            }
+
+                            @Deprecated("Deprecated in Java")
+                            override fun onError(id: String?) {
+                                if (id == utteranceId && resumed.compareAndSet(false, true)) {
+                                    cont.resume(
+                                        TtsSynthOutcome(
+                                            completed = false,
+                                            errorCode = TextToSpeech.ERROR,
+                                            stopped = false
+                                        )
+                                    )
+                                }
+                            }
+
+                            override fun onError(id: String?, errorCode: Int) {
+                                if (id == utteranceId && resumed.compareAndSet(false, true)) {
+                                    cont.resume(TtsSynthOutcome(completed = false, errorCode = errorCode, stopped = false))
+                                }
+                            }
+
+                            override fun onStop(id: String?, interrupted: Boolean) {
+                                if (id == utteranceId && resumed.compareAndSet(false, true)) {
+                                    cont.resume(TtsSynthOutcome(completed = false, errorCode = null, stopped = true))
+                                }
+                            }
+                        })
+
+                        val params = Bundle().apply {
+                            putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, utteranceId)
+                        }
+                        val enqueue = runCatching {
+                            engine.synthesizeToFile(text, params, tempWav, utteranceId)
+                        }.getOrDefault(TextToSpeech.ERROR)
+                        if (enqueue != TextToSpeech.SUCCESS && resumed.compareAndSet(false, true)) {
+                            cont.resume(TtsSynthOutcome(completed = false, errorCode = enqueue, stopped = false))
+                        }
+
+                        cont.invokeOnCancellation {
+                            mainHandler.post { runCatching { engine.stop() } }
+                            runCatching { tempWav.delete() }
+                        }
+                    }
                 }
             }
-        } ?: false
-
-        if (synthesized && tempWav.exists() && tempWav.length() > 44L) {
-            val wavBytes = withContext(Dispatchers.IO) {
-                runCatching { tempWav.readBytes() }.getOrNull()
-            }
+        } catch (e: CancellationException) {
             runCatching { tempWav.delete() }
-            val parsed = wavBytes?.let { WavPcmParser.parse(it) }
-            if (parsed != null && !isMuted && isSessionActive(gen)) {
-                outputQueue.enqueue(parsed.monoSamples, parsed.sampleRateHz)
+            throw e
+        }
+
+        val rawBytes: ByteArray
+        val streamRate: Int
+        val streamFormat: Int
+        val streamChannels: Int
+        val streamOverflow: Boolean
+        synchronized(rawLock) {
+            rawBytes = rawStream.toByteArray()
+            streamRate = rawSampleRateHz
+            streamFormat = rawAudioFormat
+            streamChannels = rawChannelCount
+            streamOverflow = rawOverflow
+        }
+
+        var wavBytes: ByteArray? = null
+        try {
+            if (!isSessionActive(gen) || isMuted || outcome?.stopped == true) {
                 return
             }
-        } else {
+
+            // Path 1: prefer in-memory PCM/float chunks captured via onBeginSynthesis + onAudioAvailable.
+            if (!streamOverflow && rawBytes.isNotEmpty()) {
+                val rawParsed = TtsAudioDecoder.decodeRawStream(
+                    bytes = rawBytes,
+                    sampleRateHz = streamRate,
+                    encoding = streamFormat,
+                    channelCount = streamChannels
+                )
+                if (rawParsed != null && isSessionActive(gen) && !isMuted) {
+                    outputQueue.enqueue(rawParsed.monoSamples, rawParsed.sampleRateHz)
+                    return
+                }
+            }
+
+            // Path 2: fall back to WAV file written by synthesizeToFile (with one brief flush retry).
+            if (tempWav.exists() && tempWav.length() <= 44L && outcome?.completed == true) {
+                delay(TTS_FILE_FLUSH_RETRY_MS)
+            }
+            if (!isSessionActive(gen) || isMuted) return
+
+            wavBytes = withContext(Dispatchers.IO) {
+                if (tempWav.exists()) runCatching { tempWav.readBytes() }.getOrNull() else null
+            }
+            val parsedWav = wavBytes?.let { WavPcmParser.parse(it) }
+            if (parsedWav != null && isSessionActive(gen) && !isMuted) {
+                outputQueue.enqueue(parsedWav.monoSamples, parsedWav.sampleRateHz)
+                return
+            }
+        } finally {
             runCatching { tempWav.delete() }
         }
 
-        Log.w(TAG, "TTS synthesizeToFile did not produce valid PCM16 WAV")
+        if (!isSessionActive(gen) || isMuted) return
+
+        // Path 3: if no Android Speaker peers are connected, let the engine speak locally as a last resort.
+        if (!BluetoothPeerManager.hasConnectedPeers() && playOnLocalOutput) {
+            if (speakLocallyFallback(engine, text, utteranceId, gen)) {
+                return
+            }
+        }
+
+        if (!isSessionActive(gen) || isMuted) return
+
+        val engineLabel = activeTtsEngineName ?: "default"
+        val diagnostic = when {
+            outcome == null -> "TTS timed out ($engineLabel)"
+            outcome.errorCode != null -> "TTS error ${outcome.errorCode} ($engineLabel)"
+            wavBytes != null && wavBytes.isNotEmpty() -> "TTS audio unreadable (${WavPcmParser.describeHeader(wavBytes)})"
+            rawBytes.isNotEmpty() -> "TTS stream unreadable (fmt=$streamFormat rate=$streamRate ch=$streamChannels bytes=${rawBytes.size})"
+            else -> "TTS produced no audio ($engineLabel)"
+        }
+        Log.w(TAG, "TTS dual capture failed: $diagnostic")
         MegaphoneStateHolder.update {
             it.copy(
                 translationState = it.translationState.copy(
-                    statusNote = context.getString(R.string.translation_tts_unavailable)
+                    statusNote = diagnostic
                 )
             )
         }
         resetToListeningIfIdle()
+    }
+
+    private suspend fun speakLocallyFallback(
+        engine: TextToSpeech,
+        text: String,
+        baseUtteranceId: String,
+        gen: Long
+    ): Boolean {
+        val speakId = "${baseUtteranceId}_speak"
+        val outcome: TtsSynthOutcome? = try {
+            withTimeoutOrNull(TTS_SYNTH_TIMEOUT_MS) {
+                withContext(Dispatchers.Main) {
+                    suspendCancellableCoroutine<TtsSynthOutcome> { cont ->
+                        val resumed = AtomicBoolean(false)
+                        engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                            override fun onStart(id: String?) {
+                                if (id == speakId && isSessionActive(gen) && !isMuted) {
+                                    MegaphoneStateHolder.update {
+                                        it.copy(
+                                            translationState = it.translationState.copy(phase = TranslationPhase.SPEAKING)
+                                        )
+                                    }
+                                }
+                            }
+
+                            override fun onDone(id: String?) {
+                                if (id == speakId && resumed.compareAndSet(false, true)) {
+                                    cont.resume(TtsSynthOutcome(completed = true, errorCode = null, stopped = false))
+                                }
+                            }
+
+                            @Deprecated("Deprecated in Java")
+                            override fun onError(id: String?) {
+                                if (id == speakId && resumed.compareAndSet(false, true)) {
+                                    cont.resume(
+                                        TtsSynthOutcome(
+                                            completed = false,
+                                            errorCode = TextToSpeech.ERROR,
+                                            stopped = false
+                                        )
+                                    )
+                                }
+                            }
+
+                            override fun onError(id: String?, errorCode: Int) {
+                                if (id == speakId && resumed.compareAndSet(false, true)) {
+                                    cont.resume(TtsSynthOutcome(completed = false, errorCode = errorCode, stopped = false))
+                                }
+                            }
+
+                            override fun onStop(id: String?, interrupted: Boolean) {
+                                if (id == speakId && resumed.compareAndSet(false, true)) {
+                                    cont.resume(TtsSynthOutcome(completed = false, errorCode = null, stopped = true))
+                                }
+                            }
+                        })
+
+                        val params = Bundle().apply {
+                            putString(TextToSpeech.Engine.KEY_PARAM_UTTERANCE_ID, speakId)
+                        }
+                        val enqueue = runCatching {
+                            engine.speak(text, TextToSpeech.QUEUE_ADD, params, speakId)
+                        }.getOrDefault(TextToSpeech.ERROR)
+                        if (enqueue != TextToSpeech.SUCCESS && resumed.compareAndSet(false, true)) {
+                            cont.resume(TtsSynthOutcome(completed = false, errorCode = enqueue, stopped = false))
+                        }
+
+                        cont.invokeOnCancellation {
+                            mainHandler.post { runCatching { engine.stop() } }
+                        }
+                    }
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } finally {
+            lastLocalSpeechEndedMs = System.currentTimeMillis()
+            resetToListeningIfIdle()
+        }
+        return outcome?.completed == true || outcome?.stopped == true
     }
 
     private fun isSessionActive(gen: Long): Boolean {

@@ -105,10 +105,132 @@ class TranslationSupportTest {
     fun `wav parser rejects invalid truncated and non-pcm payloads`() {
         assertNull(WavPcmParser.parse(ByteArray(0)))
         assertNull(WavPcmParser.parse("NOT_A_WAV_FILE_HEADER_DATA".toByteArray()))
-        assertNull(WavPcmParser.parse(buildWav(16000, 1, 8, audioFormat = 1, pcmSamples = shortArrayOf(1, 2))))
-        assertNull(WavPcmParser.parse(buildWav(16000, 1, 16, audioFormat = 3, pcmSamples = shortArrayOf(1, 2))))
+        assertNull(WavPcmParser.parse(buildWav(16000, 1, 8, audioFormat = 7, pcmSamples = shortArrayOf(1, 2)))) // mu-law unsupported
+        assertNull(WavPcmParser.parse(buildWav(16000, 1, 24, audioFormat = 1, pcmSamples = shortArrayOf(1, 2, 3)))) // 24-bit unsupported
+        assertNull(WavPcmParser.parse(buildWav(16000, 1, 16, audioFormat = 3, pcmSamples = shortArrayOf(1, 2)))) // float must be 32-bit
         val truncated = buildWav(16000, 1, 16, 1, shortArrayOf(10, 20, 30, 40)).copyOf(20)
         assertNull(WavPcmParser.parse(truncated))
+    }
+
+    @Test
+    fun `wav parser decodes 8-bit pcm and 32-bit ieee float wav payloads`() {
+        val pcm8Bytes = byteArrayOf(0, 128.toByte(), 255.toByte())
+        val wav8 = buildRawWav(sampleRate = 16000, channels = 1, bitsPerSample = 8, audioFormat = 1, dataBytes = pcm8Bytes)
+        val parsed8 = WavPcmParser.parse(wav8)
+        assertNotNull(parsed8)
+        assertEquals(16000, parsed8!!.sampleRateHz)
+        assertArrayEquals(shortArrayOf(-32768, 0, 32512), parsed8.monoSamples)
+
+        val floatBytes = ByteBuffer.allocate(4 * 4).order(ByteOrder.LITTLE_ENDIAN)
+            .putFloat(-1.0f)
+            .putFloat(0.0f)
+            .putFloat(0.5f)
+            .putFloat(1.5f) // clamped to 1.0f
+            .array()
+        val wavFloat = buildRawWav(sampleRate = 24000, channels = 1, bitsPerSample = 32, audioFormat = 3, dataBytes = floatBytes)
+        val parsedFloat = WavPcmParser.parse(wavFloat)
+        assertNotNull(parsedFloat)
+        assertEquals(24000, parsedFloat!!.sampleRateHz)
+        assertArrayEquals(shortArrayOf(-32767, 0, 16384, 32767), parsedFloat.monoSamples)
+    }
+
+    @Test
+    fun `wav parser decodes WAVE_FORMAT_EXTENSIBLE for pcm16 and ieee float`() {
+        val expected = shortArrayOf(100, -200, 3000, -4000)
+        val pcmBytes = ByteBuffer.allocate(expected.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+            .apply { expected.forEach { putShort(it) } }
+            .array()
+        val extPcmWav = buildExtensibleWav(
+            sampleRate = 22050,
+            channels = 1,
+            bitsPerSample = 16,
+            subFormatTag = 1,
+            dataBytes = pcmBytes
+        )
+        val parsedPcm = WavPcmParser.parse(extPcmWav)
+        assertNotNull(parsedPcm)
+        assertEquals(22050, parsedPcm!!.sampleRateHz)
+        assertArrayEquals(expected, parsedPcm.monoSamples)
+
+        val floatBytes = ByteBuffer.allocate(8 * 4).order(ByteOrder.LITTLE_ENDIAN)
+            .putFloat(0.5f).putFloat(-0.5f) // frame 0 -> 0.0
+            .putFloat(1.0f).putFloat(1.0f)  // frame 1 -> 1.0
+            .array()
+        val extFloatWav = buildExtensibleWav(
+            sampleRate = 48000,
+            channels = 2,
+            bitsPerSample = 32,
+            subFormatTag = 3,
+            dataBytes = floatBytes.copyOf(16)
+        )
+        val parsedFloat = WavPcmParser.parse(extFloatWav)
+        assertNotNull(parsedFloat)
+        assertEquals(48000, parsedFloat!!.sampleRateHz)
+        assertArrayEquals(shortArrayOf(0, 32767), parsedFloat.monoSamples)
+    }
+
+    @Test
+    fun `wav parser handles streaming placeholder data chunk sizes`() {
+        val expected = shortArrayOf(500, -500, 1000, -1000)
+        val dataBytes = ByteBuffer.allocate(expected.size * 2).order(ByteOrder.LITTLE_ENDIAN)
+            .apply { expected.forEach { putShort(it) } }
+            .array()
+
+        val zeroSizeWav = buildRawWav(16000, 1, 16, 1, dataBytes, dataSizeOverride = 0)
+        val parsedZero = WavPcmParser.parse(zeroSizeWav)
+        assertNotNull(parsedZero)
+        assertArrayEquals(expected, parsedZero!!.monoSamples)
+
+        val maxSizeWav = buildRawWav(16000, 1, 16, 1, dataBytes, dataSizeOverride = -1) // 0xFFFFFFFF unsigned
+        val parsedMax = WavPcmParser.parse(maxSizeWav)
+        assertNotNull(parsedMax)
+        assertArrayEquals(expected, parsedMax!!.monoSamples)
+    }
+
+    @Test
+    fun `wav parser describeHeader formats diagnostic info cleanly`() {
+        assertEquals("size=5", WavPcmParser.describeHeader(ByteArray(5)))
+        val nonRiff = "NOT_A_WAV_FILE_HEADER_DATA".toByteArray()
+        assertTrue(WavPcmParser.describeHeader(nonRiff).startsWith("non-RIFF"))
+        val valid = buildWav(22050, 2, 16, 1, shortArrayOf(10, 20, 30, 40))
+        val desc = WavPcmParser.describeHeader(valid)
+        assertTrue(desc.contains("fmt=1"))
+        assertTrue(desc.contains("ch=2"))
+        assertTrue(desc.contains("rate=22050"))
+        assertTrue(desc.contains("bits=16"))
+        assertTrue(desc.contains("data=8"))
+    }
+
+    @Test
+    fun `tts audio decoder decodes pcm16 pcm8 and float32 mono and stereo streams`() {
+        val pcm16Stereo = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            .putShort(1000).putShort(3000)
+            .putShort(-2000).putShort(-4000)
+            .array()
+        val decoded16 = TtsAudioDecoder.decodeRawStream(pcm16Stereo, 16000, TtsAudioDecoder.ENCODING_PCM_16BIT, 2)
+        assertNotNull(decoded16)
+        assertArrayEquals(shortArrayOf(2000, -3000), decoded16!!.monoSamples)
+
+        val pcm8Stereo = byteArrayOf(0, 255.toByte(), 128.toByte(), 128.toByte())
+        val decoded8 = TtsAudioDecoder.decodeRawStream(pcm8Stereo, 16000, TtsAudioDecoder.ENCODING_PCM_8BIT, 2)
+        assertNotNull(decoded8)
+        assertArrayEquals(shortArrayOf(-128, 0), decoded8!!.monoSamples)
+
+        val floatBytes = ByteBuffer.allocate(16).order(ByteOrder.LITTLE_ENDIAN)
+            .putFloat(Float.NaN)
+            .putFloat(Float.POSITIVE_INFINITY)
+            .putFloat(-2.0f)
+            .putFloat(0.25f)
+            .array()
+        val decodedFloat = TtsAudioDecoder.decodeRawStream(floatBytes, 24000, TtsAudioDecoder.ENCODING_PCM_FLOAT, 1)
+        assertNotNull(decodedFloat)
+        assertArrayEquals(shortArrayOf(0, 0, -32767, 8192), decodedFloat!!.monoSamples)
+
+        // Reject invalid parameters / unsupported encodings
+        assertNull(TtsAudioDecoder.decodeRawStream(ByteArray(0), 16000, TtsAudioDecoder.ENCODING_PCM_16BIT, 1))
+        assertNull(TtsAudioDecoder.decodeRawStream(pcm16Stereo, 4000, TtsAudioDecoder.ENCODING_PCM_16BIT, 1))
+        assertNull(TtsAudioDecoder.decodeRawStream(pcm16Stereo, 16000, TtsAudioDecoder.ENCODING_PCM_16BIT, 0))
+        assertNull(TtsAudioDecoder.decodeRawStream(pcm16Stereo, 16000, 99, 1))
     }
 
     @Test
@@ -409,6 +531,86 @@ class TranslationSupportTest {
         writeIntLE(dataBytes.size)
         out.write(dataBytes)
 
+        return out.toByteArray()
+    }
+
+    private fun buildRawWav(
+        sampleRate: Int,
+        channels: Int,
+        bitsPerSample: Int,
+        audioFormat: Int,
+        dataBytes: ByteArray,
+        dataSizeOverride: Int? = null
+    ): ByteArray {
+        val byteRate = sampleRate * channels * (bitsPerSample / 8)
+        val blockAlign = channels * (bitsPerSample / 8)
+        val out = ByteArrayOutputStream()
+        fun writeAscii(text: String) = out.write(text.toByteArray(Charsets.US_ASCII))
+        fun writeIntLE(v: Int) = out.write(
+            ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()
+        )
+        fun writeShortLE(v: Int) = out.write(
+            ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(v.toShort()).array()
+        )
+
+        val riffChunkSize = 4 + (8 + 16) + (8 + dataBytes.size)
+        writeAscii("RIFF")
+        writeIntLE(riffChunkSize)
+        writeAscii("WAVE")
+        writeAscii("fmt ")
+        writeIntLE(16)
+        writeShortLE(audioFormat)
+        writeShortLE(channels)
+        writeIntLE(sampleRate)
+        writeIntLE(byteRate)
+        writeShortLE(blockAlign)
+        writeShortLE(bitsPerSample)
+        writeAscii("data")
+        writeIntLE(dataSizeOverride ?: dataBytes.size)
+        out.write(dataBytes)
+        return out.toByteArray()
+    }
+
+    private fun buildExtensibleWav(
+        sampleRate: Int,
+        channels: Int,
+        bitsPerSample: Int,
+        subFormatTag: Int,
+        dataBytes: ByteArray
+    ): ByteArray {
+        val byteRate = sampleRate * channels * (bitsPerSample / 8)
+        val blockAlign = channels * (bitsPerSample / 8)
+        val out = ByteArrayOutputStream()
+        fun writeAscii(text: String) = out.write(text.toByteArray(Charsets.US_ASCII))
+        fun writeIntLE(v: Int) = out.write(
+            ByteBuffer.allocate(4).order(ByteOrder.LITTLE_ENDIAN).putInt(v).array()
+        )
+        fun writeShortLE(v: Int) = out.write(
+            ByteBuffer.allocate(2).order(ByteOrder.LITTLE_ENDIAN).putShort(v.toShort()).array()
+        )
+
+        val fmtChunkSize = 40
+        val riffChunkSize = 4 + (8 + fmtChunkSize) + (8 + dataBytes.size)
+        writeAscii("RIFF")
+        writeIntLE(riffChunkSize)
+        writeAscii("WAVE")
+        writeAscii("fmt ")
+        writeIntLE(fmtChunkSize)
+        writeShortLE(0xFFFE) // WAVE_FORMAT_EXTENSIBLE
+        writeShortLE(channels)
+        writeIntLE(sampleRate)
+        writeIntLE(byteRate)
+        writeShortLE(blockAlign)
+        writeShortLE(bitsPerSample)
+        writeShortLE(22) // cbSize
+        writeShortLE(bitsPerSample) // wValidBitsPerSample
+        writeIntLE(0) // dwChannelMask
+        // SubFormat GUID (first 2 bytes little-endian = subFormatTag)
+        writeShortLE(subFormatTag)
+        out.write(ByteArray(14))
+        writeAscii("data")
+        writeIntLE(dataBytes.size)
+        out.write(dataBytes)
         return out.toByteArray()
     }
 }
