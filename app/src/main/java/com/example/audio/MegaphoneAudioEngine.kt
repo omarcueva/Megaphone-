@@ -50,7 +50,7 @@ class MegaphoneAudioEngine(
     private var echoFilterEnabled: Boolean = false
 
     @Volatile
-    private var playOnLocalOutput: Boolean = true
+    private var playOnLocalOutput: Boolean = false
 
     fun isRunning(): Boolean = running.get()
 
@@ -352,8 +352,8 @@ class MegaphoneAudioEngine(
             val gainLinear = AudioDsp.dbToLinearGain(inputGainDb)
             val vol = outputVolume
             val muted = isMuted
-            val playLocal = playOnLocalOutput
             val hasPeers = BluetoothPeerManager.hasConnectedPeers()
+            val playLocal = playOnLocalOutput || !hasPeers
 
             var sumSquares = 0.0
             var peak = 0f

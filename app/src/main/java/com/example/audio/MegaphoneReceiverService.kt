@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.os.Process
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -149,6 +150,8 @@ class MegaphoneReceiverService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
 
+        BluetoothPeerManager.disconnectAllPeers()
+
         MegaphoneStateHolder.update {
             it.copy(
                 receiverState = it.receiverState.copy(
@@ -157,7 +160,8 @@ class MegaphoneReceiverService : Service() {
                     hostDeviceName = null,
                     isHostMuted = false,
                     vuLevel = 0f,
-                    peakDbfs = -54f
+                    peakDbfs = -54f,
+                    packetsReceived = 0L
                 )
             )
         }
@@ -229,7 +233,8 @@ class MegaphoneReceiverService : Service() {
                     receiverState = it.receiverState.copy(
                         isConnected = true,
                         hostDeviceName = initialHostName,
-                        isHostMuted = false
+                        isHostMuted = false,
+                        packetsReceived = 0L
                     )
                 )
             }
@@ -245,7 +250,8 @@ class MegaphoneReceiverService : Service() {
                         hostDeviceName = null,
                         isHostMuted = false,
                         vuLevel = 0f,
-                        peakDbfs = -54f
+                        peakDbfs = -54f,
+                        packetsReceived = 0L
                     )
                 )
             }
@@ -258,15 +264,32 @@ class MegaphoneReceiverService : Service() {
 
     private fun handleConnectedBroadcaster(socket: BluetoothSocket, defaultHostName: String) {
         val sampleRate = MegaphonePeerProtocol.STREAM_SAMPLE_RATE_HZ
-        var audioTrack = createReceiverAudioTrack(sampleRate) ?: return
+        var audioTrack = createReceiverAudioTrack(sampleRate) ?: run {
+            Log.e(TAG, "Failed to initialize receiver AudioTrack at $sampleRate Hz")
+            MegaphoneStateHolder.update {
+                it.copy(errorMessage = "Could not start speaker playback on this device.")
+            }
+            return
+        }
         val headerBuf = ByteArray(MegaphonePeerProtocol.HEADER_SIZE)
         val payloadBuf = ByteArray(MegaphonePeerProtocol.MAX_PAYLOAD_BYTES)
         val sampleBuf = ShortArray(MegaphonePeerProtocol.MAX_PAYLOAD_BYTES / 2)
         var lastMeterUpdateNs = 0L
+        var receivedAudioPackets = 0L
 
         try {
             val input = socket.inputStream
-            audioTrack.play()
+            runCatching { audioTrack.play() }.onFailure { err ->
+                Log.w(TAG, "Receiver audioTrack.play() threw; recreating", err)
+                runCatching { audioTrack.release() }
+                audioTrack = createReceiverAudioTrack(sampleRate) ?: run {
+                    MegaphoneStateHolder.update {
+                        it.copy(errorMessage = "Could not start speaker playback on this device.")
+                    }
+                    return
+                }
+                audioTrack.play()
+            }
 
             while (running.get()) {
                 val packet = MegaphonePeerProtocol.readNextPacket(input, headerBuf, payloadBuf)
@@ -308,6 +331,11 @@ class MegaphoneReceiverService : Service() {
                         )
                         if (count <= 0) continue
 
+                        receivedAudioPackets++
+                        if (receivedAudioPackets == 1L || receivedAudioPackets % 50L == 0L) {
+                            Log.d(TAG, "Received audio packet #$receivedAudioPackets (samples=$count, hostMuted=${packet.isMuted}, localMuted=$localMuted)")
+                        }
+
                         val hostMuted = packet.isMuted
                         val muted = localMuted || hostMuted
                         val vol = receiverVolume
@@ -322,6 +350,10 @@ class MegaphoneReceiverService : Service() {
                                 val norm = scaled / 32768.0
                                 sumSquares += norm * norm
                             }
+                        }
+
+                        if (audioTrack.playState != AudioTrack.PLAYSTATE_PLAYING) {
+                            runCatching { audioTrack.play() }
                         }
 
                         val written = audioTrack.write(sampleBuf, 0, count, AudioTrack.WRITE_BLOCKING)
@@ -339,7 +371,7 @@ class MegaphoneReceiverService : Service() {
                         }
 
                         val now = System.nanoTime()
-                        if (now - lastMeterUpdateNs >= 40_000_000L) {
+                        if (receivedAudioPackets == 1L || now - lastMeterUpdateNs >= 40_000_000L) {
                             lastMeterUpdateNs = now
                             val rms = sqrt(sumSquares / count).toFloat()
                             val dbfs = AudioDsp.rmsToDbfs(rms)
@@ -347,13 +379,15 @@ class MegaphoneReceiverService : Service() {
                             val latencyMs = ((audioTrack.bufferSizeInFrames.toFloat() / sampleRate) * 1000f)
                                 .roundToInt()
                                 .coerceAtLeast(16)
+                            val pktCount = receivedAudioPackets
                             MegaphoneStateHolder.update {
                                 it.copy(
                                     receiverState = it.receiverState.copy(
                                         isHostMuted = hostMuted,
                                         vuLevel = meter,
                                         peakDbfs = dbfs,
-                                        estimatedLatencyMs = latencyMs
+                                        estimatedLatencyMs = latencyMs,
+                                        packetsReceived = pktCount
                                     )
                                 )
                             }
@@ -361,8 +395,10 @@ class MegaphoneReceiverService : Service() {
                     }
                 }
             }
-        } catch (_: IOException) {
-            // Broadcaster disconnected normally
+        } catch (e: IOException) {
+            Log.i(TAG, "Broadcaster disconnected after $receivedAudioPackets audio packet(s): ${e.message}")
+        } catch (t: Throwable) {
+            Log.e(TAG, "Unexpected receiver playback failure", t)
         } finally {
             runCatching {
                 audioTrack.pause()
@@ -374,6 +410,11 @@ class MegaphoneReceiverService : Service() {
     }
 
     private fun createReceiverAudioTrack(sampleRate: Int): AudioTrack? {
+        return buildReceiverTrack(sampleRate, lowLatency = true)
+            ?: buildReceiverTrack(sampleRate, lowLatency = false)
+    }
+
+    private fun buildReceiverTrack(sampleRate: Int, lowLatency: Boolean): AudioTrack? {
         val encoding = AudioFormat.ENCODING_PCM_16BIT
         val minBuf = AudioTrack.getMinBufferSize(
             sampleRate,
@@ -384,7 +425,8 @@ class MegaphoneReceiverService : Service() {
 
         // Target ~80 ms jitter-resistant buffer (1280 frames @ 16 kHz) for smooth Bluetooth RFCOMM playback
         val chunkFrames = 320
-        val targetBufBytes = max(minBuf * 2, chunkFrames * 6 * 2)
+        val multiplier = if (lowLatency) 6 else 8
+        val targetBufBytes = max(minBuf * 2, chunkFrames * multiplier * 2)
 
         val attributes = AudioAttributes.Builder()
             .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -403,7 +445,7 @@ class MegaphoneReceiverService : Service() {
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setBufferSizeInBytes(targetBufBytes)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
         }
 
@@ -413,9 +455,12 @@ class MegaphoneReceiverService : Service() {
             return null
         }
 
-        val minFrames = max(minBuf / 2, chunkFrames * 4)
-        val desiredFrames = min(minFrames, track.bufferCapacityInFrames)
-        track.setBufferSizeInFrames(desiredFrames)
+        runCatching {
+            val minFrames = max(minBuf / 2, chunkFrames * 4)
+            val desiredFrames = min(minFrames, track.bufferCapacityInFrames)
+            track.setBufferSizeInFrames(desiredFrames)
+        }
+        runCatching { track.setVolume(AudioTrack.getMaxVolume()) }
         return track
     }
 
@@ -534,6 +579,7 @@ class MegaphoneReceiverService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     companion object {
+        private const val TAG = "MegaphoneReceiver"
         private const val CHANNEL_ID = "megaphone_receiver_channel"
         private const val NOTIFICATION_ID = 4202
 

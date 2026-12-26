@@ -15,12 +15,14 @@ import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Process
+import android.util.Log
 import androidx.core.content.ContextCompat
 import java.io.IOException
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Singleton managing Bluetooth Classic RFCOMM peer-to-peer audio streams between
@@ -34,9 +36,11 @@ import java.util.concurrent.atomic.AtomicInteger
  */
 object BluetoothPeerManager {
 
+    private const val TAG = "BluetoothPeerManager"
     private const val MAX_QUEUED_FRAMES_PER_PEER = 25
 
     private val sequenceCounter = AtomicInteger(0)
+    private val sentAudioFrameCounter = AtomicLong(0L)
     private val activePeers = ConcurrentHashMap<String, PeerConnection>()
     private val discoveredDevices = ConcurrentHashMap<String, BluetoothDevice>()
     private val connectingAddresses = ConcurrentHashMap.newKeySet<String>()
@@ -245,6 +249,9 @@ object BluetoothPeerManager {
                         publishPeerList()
                     }
                 )
+                if (activePeers.isEmpty()) {
+                    sentAudioFrameCounter.set(0L)
+                }
                 activePeers[address] = connection
                 connection.start()
 
@@ -259,6 +266,19 @@ object BluetoothPeerManager {
                     payload = nameBytes
                 )
                 connection.enqueue(helloPacket)
+                // Immediately synchronize current mute state so receivers never stay stuck muted
+                val initialMuteFlags = if (MegaphoneStateHolder.state.value.isMuted) {
+                    MegaphonePeerProtocol.FLAG_MUTED
+                } else {
+                    0
+                }
+                val mutePacket = MegaphonePeerProtocol.encodePacket(
+                    type = MegaphonePeerProtocol.TYPE_MUTE_STATE,
+                    sequence = nextSequence(),
+                    flags = initialMuteFlags
+                )
+                connection.enqueue(mutePacket)
+                Log.i(TAG, "Connected to peer $safeName ($address), synced muted=${initialMuteFlags != 0}")
             } catch (_: IOException) {
                 runCatching { socket?.close() }
                 failedAddresses.add(address)
@@ -292,6 +312,7 @@ object BluetoothPeerManager {
         val snapshot = activePeers.values.toList()
         activePeers.clear()
         connectingAddresses.clear()
+        sentAudioFrameCounter.set(0L)
         snapshot.forEach { it.close() }
         publishPeerList()
     }
@@ -322,6 +343,13 @@ object BluetoothPeerManager {
 
         activePeers.values.forEach { peer ->
             peer.enqueue(packet)
+        }
+        val count = sentAudioFrameCounter.incrementAndGet()
+        if (count == 1L || count % 10L == 0L) {
+            MegaphoneStateHolder.update { it.copy(peerAudioFramesSent = count) }
+        }
+        if (count == 1L || count % 50L == 0L) {
+            Log.d(TAG, "Broadcast audio frame #$count to ${activePeers.size} peer(s), muted=$isMuted, bytes=${packet.size}")
         }
     }
 
@@ -427,10 +455,15 @@ object BluetoothPeerManager {
                 .thenBy { it.name.lowercase() }
         )
 
+        if (activePeers.isEmpty()) {
+            sentAudioFrameCounter.set(0L)
+        }
+        val sentFrames = if (activePeers.isEmpty()) 0L else sentAudioFrameCounter.get()
         MegaphoneStateHolder.update {
             it.copy(
                 peerDevices = sorted,
                 connectedPeerCount = activePeers.size,
+                peerAudioFramesSent = sentFrames,
                 bluetoothEnabledOnPhone = btOn
             )
         }
@@ -467,8 +500,10 @@ object BluetoothPeerManager {
                     }
                 } catch (_: InterruptedException) {
                     // Normal shutdown
-                } catch (_: IOException) {
-                    // Remote receiver disconnected
+                } catch (e: IOException) {
+                    Log.w(TAG, "Peer writer disconnected for $name ($address): ${e.message}")
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Unexpected peer writer failure for $name ($address)", t)
                 } finally {
                     close()
                 }

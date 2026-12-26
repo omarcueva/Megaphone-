@@ -93,13 +93,15 @@ class LiveAudioOutputQueue(
     private var isMuted: Boolean = false
 
     @Volatile
-    private var playOnLocalOutput: Boolean = true
+    private var playOnLocalOutput: Boolean = false
 
     @Volatile
     private var bluetoothRouteEnabled: Boolean = true
 
     @Volatile
     private var lowLatencyScoMode: Boolean = false
+
+    fun isRunning(): Boolean = running.get() && workerThread?.isAlive == true
 
     fun isSpeaking(): Boolean = speaking.get()
 
@@ -122,7 +124,8 @@ class LiveAudioOutputQueue(
     }
 
     fun start() {
-        if (running.getAndSet(true)) return
+        if (running.get() && workerThread?.isAlive == true) return
+        running.set(true)
         queue.clear()
         workerThread = Thread(::runOutputLoop, "LingoteLiveAudioOut").apply {
             priority = Thread.MAX_PRIORITY
@@ -131,7 +134,15 @@ class LiveAudioOutputQueue(
     }
 
     fun enqueue(samples: ShortArray, sampleRateHz: Int) {
-        if (!running.get() || isMuted || samples.isEmpty()) return
+        if (samples.isEmpty()) return
+        if (isMuted) {
+            Log.d(TAG, "Dropping translated chunk (${samples.size} samples): muted")
+            return
+        }
+        if (!running.get() || workerThread?.isAlive != true) {
+            Log.w(TAG, "Output queue worker not alive; restarting before enqueue (${samples.size} samples @ ${sampleRateHz}Hz)")
+            start()
+        }
         lastAudioEnqueueNs.set(System.nanoTime())
         val chunk = AudioChunk(sampleRateHz, samples)
         while (!queue.offer(chunk)) {
@@ -178,19 +189,30 @@ class LiveAudioOutputQueue(
         var sliceScratch = ShortArray(1024)
         var lastMeterUpdateNs = 0L
         var nextFrameDeadlineNs = 0L
+        var totalPeerFramesSent = 0L
 
         try {
             while (running.get()) {
-                val chunk = queue.poll(40L, TimeUnit.MILLISECONDS)
+                val chunk = try {
+                    queue.poll(40L, TimeUnit.MILLISECONDS)
+                } catch (_: InterruptedException) {
+                    if (!running.get()) break
+                    continue
+                }
                 if (chunk == null) {
                     // Flush trailing peer samples once speech pauses briefly
                     if (peerAccumCount > 0 && BluetoothPeerManager.hasConnectedPeers() && !isMuted) {
                         for (i in peerAccumCount until peerPacketFrames) peerAccum[i] = 0
-                        BluetoothPeerManager.broadcastAudioFrame(
-                            samples16k = peerAccum,
-                            sampleCount = peerPacketFrames,
-                            isMuted = false
-                        )
+                        runCatching {
+                            BluetoothPeerManager.broadcastAudioFrame(
+                                samples16k = peerAccum,
+                                sampleCount = peerPacketFrames,
+                                isMuted = false
+                            )
+                            totalPeerFramesSent++
+                        }.onFailure { err ->
+                            Log.w(TAG, "Failed flushing trailing peer frame", err)
+                        }
                         peerAccumCount = 0
                     }
                     if (speaking.get() && (System.nanoTime() - lastAudioEnqueueNs.get()) > 250_000_000L) {
@@ -202,137 +224,176 @@ class LiveAudioOutputQueue(
 
                 if (isMuted || chunk.samples.isEmpty()) continue
 
-                if (chunk.sampleRateHz != currentSampleRate) {
-                    currentSampleRate = chunk.sampleRateHz
-                    downsampler = PcmDownsampler(currentSampleRate, MegaphonePeerProtocol.STREAM_SAMPLE_RATE_HZ)
-                    peerAccumCount = 0
-                    releaseTrack(activeTrack)
-                    activeTrack = null
-                }
-
-                val chunkFrames = (currentSampleRate / 50).coerceAtLeast(160) // 20 ms slice
-                if (localScratch.size < chunkFrames) localScratch = ShortArray(chunkFrames)
-                if (sliceScratch.size < chunkFrames) sliceScratch = ShortArray(chunkFrames)
-                if (peerScratch.size < chunkFrames) peerScratch = ShortArray(chunkFrames)
-
-                val useCommBt = bluetoothRouteEnabled && (router.hasBleAudioOutput() || lowLatencyScoMode)
-                if (playOnLocalOutput) {
-                    if (activeTrack == null || activeTrackCommMode != useCommBt) {
-                        releaseTrack(activeTrack)
-                        activeTrack = createPlaybackTrack(currentSampleRate, useCommBt)
-                        activeTrackCommMode = useCommBt
-                        activeTrack?.let { track ->
-                            router.findPreferredOutputDevice(
-                                bluetoothEnabled = bluetoothRouteEnabled,
-                                preferSco = useCommBt
-                            )?.let { target ->
-                                track.setPreferredDevice(target)
-                            }
-                            runCatching { track.play() }
-                        }
-                    }
-                } else if (activeTrack != null) {
-                    releaseTrack(activeTrack)
-                    activeTrack = null
-                }
-
-                updateSpeaking(true)
-
-                var offset = 0
-                val samples = chunk.samples
-                while (offset < samples.size && running.get() && !isMuted) {
-                    val count = min(chunkFrames, samples.size - offset)
-                    val vol = outputVolume
-                    var sumSquares = 0.0
-
-                    for (i in 0 until count) {
-                        val s = samples[offset + i]
-                        sliceScratch[i] = s
-                        val scaled = (s * vol).roundToInt().coerceIn(-32768, 32767).toShort()
-                        localScratch[i] = scaled
-                        val norm = s / 32768.0
-                        sumSquares += norm * norm
-                    }
-
-                    // Smooth real-time pacing prevents overflowing AudioTrack or Bluetooth RFCOMM queues
-                    val nowNs = System.nanoTime()
-                    val sliceDurationNs = (count * 1_000_000_000L) / currentSampleRate
-                    if (nextFrameDeadlineNs == 0L || nowNs - nextFrameDeadlineNs > 200_000_000L) {
-                        nextFrameDeadlineNs = nowNs
-                    }
-
-                    if (BluetoothPeerManager.hasConnectedPeers()) {
-                        val dsCount = downsampler.process(sliceScratch, count, peerScratch)
-                        var dsOffset = 0
-                        while (dsOffset < dsCount) {
-                            val space = peerPacketFrames - peerAccumCount
-                            val toCopy = min(space, dsCount - dsOffset)
-                            System.arraycopy(peerScratch, dsOffset, peerAccum, peerAccumCount, toCopy)
-                            peerAccumCount += toCopy
-                            dsOffset += toCopy
-                            if (peerAccumCount >= peerPacketFrames) {
-                                BluetoothPeerManager.broadcastAudioFrame(
-                                    samples16k = peerAccum,
-                                    sampleCount = peerPacketFrames,
-                                    isMuted = false
-                                )
-                                peerAccumCount = 0
-                            }
-                        }
-                    } else {
+                try {
+                    if (chunk.sampleRateHz != currentSampleRate) {
+                        currentSampleRate = chunk.sampleRateHz.coerceIn(8000, 96000)
+                        downsampler = PcmDownsampler(currentSampleRate, MegaphonePeerProtocol.STREAM_SAMPLE_RATE_HZ)
                         peerAccumCount = 0
+                        releaseTrack(activeTrack)
+                        activeTrack = null
                     }
 
-                    val track = activeTrack
-                    if (track != null && playOnLocalOutput) {
-                        val written = track.write(localScratch, 0, count, AudioTrack.WRITE_BLOCKING)
-                        if (written < 0) {
-                            Log.w(TAG, "AudioTrack write error=$written; recreating output track")
-                            releaseTrack(track)
-                            activeTrack = createPlaybackTrack(currentSampleRate, useCommBt)?.also { rebuilt ->
-                                router.findPreferredOutputDevice(
-                                    bluetoothEnabled = bluetoothRouteEnabled,
-                                    preferSco = useCommBt
-                                )?.let { target ->
-                                    rebuilt.setPreferredDevice(target)
+                    val chunkFrames = (currentSampleRate / 50).coerceAtLeast(160) // 20 ms slice
+                    val requiredPeerScratch = maxOf(
+                        chunkFrames,
+                        ((chunkFrames.toLong() * MegaphonePeerProtocol.STREAM_SAMPLE_RATE_HZ) / currentSampleRate).toInt() + 16
+                    )
+                    if (localScratch.size < chunkFrames) localScratch = ShortArray(chunkFrames)
+                    if (sliceScratch.size < chunkFrames) sliceScratch = ShortArray(chunkFrames)
+                    if (peerScratch.size < requiredPeerScratch) peerScratch = ShortArray(requiredPeerScratch)
+
+                    val hasPeersNow = BluetoothPeerManager.hasConnectedPeers()
+                    val shouldPlayLocal = playOnLocalOutput || !hasPeersNow
+                    val useCommBt = bluetoothRouteEnabled && (router.hasBleAudioOutput() || lowLatencyScoMode)
+                    if (shouldPlayLocal) {
+                        if (activeTrack == null || activeTrackCommMode != useCommBt) {
+                            releaseTrack(activeTrack)
+                            activeTrack = openLocalTrackSafely(currentSampleRate, useCommBt)
+                            activeTrackCommMode = useCommBt
+                        }
+                    } else if (activeTrack != null) {
+                        releaseTrack(activeTrack)
+                        activeTrack = null
+                    }
+
+                    updateSpeaking(true)
+
+                    var offset = 0
+                    val samples = chunk.samples
+                    while (offset < samples.size && running.get() && !isMuted) {
+                        val count = min(chunkFrames, samples.size - offset)
+                        val vol = outputVolume
+                        var sumSquares = 0.0
+
+                        for (i in 0 until count) {
+                            val s = samples[offset + i]
+                            sliceScratch[i] = s
+                            val scaled = (s * vol).roundToInt().coerceIn(-32768, 32767).toShort()
+                            localScratch[i] = scaled
+                            val norm = s / 32768.0
+                            sumSquares += norm * norm
+                        }
+
+                        // Smooth real-time pacing prevents overflowing AudioTrack or Bluetooth RFCOMM queues
+                        val nowNs = System.nanoTime()
+                        val sliceDurationNs = (count * 1_000_000_000L) / currentSampleRate
+                        if (nextFrameDeadlineNs == 0L || nowNs - nextFrameDeadlineNs > 200_000_000L) {
+                            nextFrameDeadlineNs = nowNs
+                        }
+
+                        // Always broadcast to connected Android Speaker peers FIRST so local AudioTrack issues never block them
+                        if (BluetoothPeerManager.hasConnectedPeers()) {
+                            runCatching {
+                                val dsCount = downsampler.process(sliceScratch, count, peerScratch)
+                                var dsOffset = 0
+                                while (dsOffset < dsCount) {
+                                    val space = peerPacketFrames - peerAccumCount
+                                    val toCopy = min(space, dsCount - dsOffset)
+                                    System.arraycopy(peerScratch, dsOffset, peerAccum, peerAccumCount, toCopy)
+                                    peerAccumCount += toCopy
+                                    dsOffset += toCopy
+                                    if (peerAccumCount >= peerPacketFrames) {
+                                        BluetoothPeerManager.broadcastAudioFrame(
+                                            samples16k = peerAccum,
+                                            sampleCount = peerPacketFrames,
+                                            isMuted = false
+                                        )
+                                        totalPeerFramesSent++
+                                        if (totalPeerFramesSent == 1L || totalPeerFramesSent % 50L == 0L) {
+                                            Log.i(TAG, "Streamed peer audio frame #$totalPeerFramesSent (srcRate=$currentSampleRate)")
+                                        }
+                                        peerAccumCount = 0
+                                    }
                                 }
-                                runCatching { rebuilt.play() }
-                                rebuilt.write(localScratch, 0, count, AudioTrack.WRITE_BLOCKING)
+                            }.onFailure { err ->
+                                Log.w(TAG, "Error broadcasting peer audio frame", err)
+                            }
+                        } else {
+                            peerAccumCount = 0
+                        }
+
+                        val track = activeTrack
+                        val localNow = playOnLocalOutput || !BluetoothPeerManager.hasConnectedPeers()
+                        if (track != null && localNow) {
+                            val written = runCatching {
+                                track.write(localScratch, 0, count, AudioTrack.WRITE_BLOCKING)
+                            }.getOrElse { err ->
+                                Log.w(TAG, "Local AudioTrack write threw; continuing peer stream", err)
+                                -1
+                            }
+                            if (written < 0) {
+                                Log.w(TAG, "AudioTrack write error=$written; recreating output track")
+                                releaseTrack(track)
+                                activeTrack = openLocalTrackSafely(currentSampleRate, useCommBt)
+                                activeTrack?.let { rebuilt ->
+                                    runCatching {
+                                        rebuilt.write(localScratch, 0, count, AudioTrack.WRITE_BLOCKING)
+                                    }.onFailure {
+                                        releaseTrack(rebuilt)
+                                        activeTrack = null
+                                    }
+                                }
                             }
                         }
-                    }
 
-                    // Sleep until next 20ms frame boundary so peer audio stays evenly spaced
-                    nextFrameDeadlineNs += sliceDurationNs
-                    val remainingNs = nextFrameDeadlineNs - System.nanoTime()
-                    if (remainingNs > 1_000_000L) {
-                        val sleepMs = remainingNs / 1_000_000L
-                        val sleepNanos = (remainingNs % 1_000_000L).toInt()
-                        try {
-                            Thread.sleep(sleepMs, sleepNanos)
-                        } catch (_: InterruptedException) {
-                            if (!running.get()) break
+                        // Sleep until next 20ms frame boundary so peer audio stays evenly spaced
+                        nextFrameDeadlineNs += sliceDurationNs
+                        val remainingNs = nextFrameDeadlineNs - System.nanoTime()
+                        if (remainingNs > 1_000_000L) {
+                            val sleepMs = remainingNs / 1_000_000L
+                            val sleepNanos = (remainingNs % 1_000_000L).toInt()
+                            try {
+                                Thread.sleep(sleepMs, sleepNanos)
+                            } catch (_: InterruptedException) {
+                                if (!running.get()) break
+                            }
                         }
-                    }
 
-                    val meterNow = System.nanoTime()
-                    if (meterNow - lastMeterUpdateNs >= 40_000_000L) {
-                        lastMeterUpdateNs = meterNow
-                        val rms = sqrt(sumSquares / count).toFloat()
-                        val dbfs = AudioDsp.rmsToDbfs(rms)
-                        val meter = AudioDsp.dbfsToNormalizedMeter(dbfs)
-                        onLevelChanged(meter, dbfs)
-                    }
+                        val meterNow = System.nanoTime()
+                        if (meterNow - lastMeterUpdateNs >= 40_000_000L) {
+                            lastMeterUpdateNs = meterNow
+                            val rms = sqrt(sumSquares / count).toFloat()
+                            val dbfs = AudioDsp.rmsToDbfs(rms)
+                            val meter = AudioDsp.dbfsToNormalizedMeter(dbfs)
+                            onLevelChanged(meter, dbfs)
+                        }
 
-                    offset += count
+                        offset += count
+                    }
+                } catch (t: Throwable) {
+                    Log.e(TAG, "Unexpected error in LiveAudioOutputQueue chunk loop; continuing", t)
+                    releaseTrack(activeTrack)
+                    activeTrack = null
                 }
             }
         } catch (_: InterruptedException) {
             // Normal stop
+        } catch (t: Throwable) {
+            Log.e(TAG, "Fatal error in LiveAudioOutputQueue worker", t)
         } finally {
             releaseTrack(activeTrack)
             updateSpeaking(false)
         }
+    }
+
+    private fun openLocalTrackSafely(sampleRate: Int, useCommBt: Boolean): AudioTrack? {
+        return runCatching {
+            val track = createPlaybackTrack(sampleRate, useCommBt, lowLatency = true)
+                ?: createPlaybackTrack(sampleRate, useCommBt, lowLatency = false)
+                ?: return@runCatching null
+            runCatching {
+                router.findPreferredOutputDevice(
+                    bluetoothEnabled = bluetoothRouteEnabled,
+                    preferSco = useCommBt
+                )?.let { target ->
+                    track.setPreferredDevice(target)
+                }
+            }
+            track.play()
+            track
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to open local AudioTrack ($sampleRate Hz); peer streaming unaffected", err)
+        }.getOrNull()
     }
 
     private fun releaseTrack(track: AudioTrack?) {
@@ -345,7 +406,11 @@ class LiveAudioOutputQueue(
         }
     }
 
-    private fun createPlaybackTrack(sampleRate: Int, useCommUsage: Boolean): AudioTrack? {
+    private fun createPlaybackTrack(
+        sampleRate: Int,
+        useCommUsage: Boolean,
+        lowLatency: Boolean
+    ): AudioTrack? {
         val encoding = AudioFormat.ENCODING_PCM_16BIT
         val minBuf = AudioTrack.getMinBufferSize(sampleRate, AudioFormat.CHANNEL_OUT_MONO, encoding)
         if (minBuf <= 0) return null
@@ -374,7 +439,7 @@ class LiveAudioOutputQueue(
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setBufferSizeInBytes(targetBuf)
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (lowLatency && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
         }
 

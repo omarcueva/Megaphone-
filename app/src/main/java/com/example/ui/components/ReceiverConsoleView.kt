@@ -178,8 +178,13 @@ fun ReceiverConsoleView(
                         )
                         Text(
                             text = when {
-                                receiverState.isConnected -> stringResource(
+                                receiverState.isConnected && receiverState.packetsReceived > 0L -> stringResource(
                                     R.string.receiver_subtitle_connected_fmt,
+                                    receiverState.hostDeviceName ?: "Lingote Mic",
+                                    receiverState.packetsReceived
+                                )
+                                receiverState.isConnected -> stringResource(
+                                    R.string.receiver_subtitle_connected_idle_fmt,
                                     receiverState.hostDeviceName ?: "Lingote Mic"
                                 )
                                 receiverState.isListening -> stringResource(R.string.receiver_subtitle_listening)

@@ -23,7 +23,7 @@ data class MegaphoneUserSettings(
     val bluetoothRouteEnabled: Boolean = true,
     val lowLatencyScoMode: Boolean = false,
     val echoFilterEnabled: Boolean = false,
-    val playOnLocalOutput: Boolean = true,
+    val playOnLocalOutput: Boolean = false,
     val receiverVolume: Float = 0.90f,
     val inputLanguageCode: String = TranslationLanguages.DEFAULT_CODE,
     val outputLanguageCode: String = TranslationLanguages.DEFAULT_CODE
@@ -38,7 +38,7 @@ class MegaphonePreferences(private val context: Context) {
         val BLUETOOTH_ROUTE_ENABLED = booleanPreferencesKey("bluetooth_route_enabled")
         val LOW_LATENCY_SCO_V4 = booleanPreferencesKey("low_latency_sco_v4")
         val ECHO_FILTER_V4 = booleanPreferencesKey("echo_filter_v4")
-        val PLAY_ON_LOCAL_OUTPUT = booleanPreferencesKey("play_on_local_output")
+        val PLAY_ON_LOCAL_OUTPUT = booleanPreferencesKey("play_on_local_output_v2")
         val RECEIVER_VOLUME = floatPreferencesKey("receiver_volume")
         val INPUT_LANGUAGE_CODE = stringPreferencesKey("input_language_code")
         val OUTPUT_LANGUAGE_CODE = stringPreferencesKey("output_language_code")
@@ -52,7 +52,7 @@ class MegaphonePreferences(private val context: Context) {
             bluetoothRouteEnabled = prefs[Keys.BLUETOOTH_ROUTE_ENABLED] ?: true,
             lowLatencyScoMode = prefs[Keys.LOW_LATENCY_SCO_V4] ?: false,
             echoFilterEnabled = prefs[Keys.ECHO_FILTER_V4] ?: false,
-            playOnLocalOutput = prefs[Keys.PLAY_ON_LOCAL_OUTPUT] ?: true,
+            playOnLocalOutput = prefs[Keys.PLAY_ON_LOCAL_OUTPUT] ?: false,
             receiverVolume = (prefs[Keys.RECEIVER_VOLUME] ?: 0.90f).coerceIn(0f, 1f),
             inputLanguageCode = prefs[Keys.INPUT_LANGUAGE_CODE] ?: TranslationLanguages.DEFAULT_CODE,
             outputLanguageCode = prefs[Keys.OUTPUT_LANGUAGE_CODE] ?: TranslationLanguages.DEFAULT_CODE

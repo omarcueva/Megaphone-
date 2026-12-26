@@ -50,6 +50,7 @@ import com.example.ui.theme.PeakAmber
 fun PeerDevicesCard(
     peers: List<PeerDeviceItem>,
     connectedCount: Int,
+    framesSent: Long = 0L,
     bluetoothEnabled: Boolean,
     hasBluetoothPermissions: Boolean,
     isScanning: Boolean,
@@ -133,10 +134,17 @@ fun PeerDevicesCard(
                     }
 
                     Text(
-                        text = if (hasActivePeers) {
-                            stringResource(R.string.peer_section_subtitle_connected_fmt, connectedCount)
-                        } else {
-                            stringResource(R.string.peer_section_subtitle_none)
+                        text = when {
+                            hasActivePeers && framesSent > 0L -> stringResource(
+                                R.string.peer_section_subtitle_connected_fmt,
+                                connectedCount,
+                                framesSent
+                            )
+                            hasActivePeers -> stringResource(
+                                R.string.peer_section_subtitle_connected_idle_fmt,
+                                connectedCount
+                            )
+                            else -> stringResource(R.string.peer_section_subtitle_none)
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,

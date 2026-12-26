@@ -29,7 +29,8 @@
 
     <string name="peer_section_title">App Devices (Android)</string>
     <string name="peer_section_subtitle_none">Connect other phones running Lingote in Speaker mode</string>
-    <string name="peer_section_subtitle_connected_fmt">%1$d device(s) receiving live audio</string>
+    <string name="peer_section_subtitle_connected_fmt">Streaming to %1$d device(s) · %2$d frames sent</string>
+    <string name="peer_section_subtitle_connected_idle_fmt">Connected to %1$d device(s) · waiting for audio</string>
     <string name="peer_scan_button">Scan</string>
     <string name="peer_scanning">Scanning…</string>
     <string name="peer_connect">Connect</string>
@@ -45,7 +46,8 @@
     <string name="receiver_title">Bluetooth Receiver Mode</string>
     <string name="receiver_subtitle_idle">Turn this device into a wireless speaker for another phone running Lingote.</string>
     <string name="receiver_subtitle_listening">Ready for incoming connection from a Lingote broadcaster.</string>
-    <string name="receiver_subtitle_connected_fmt">Playing live audio from %1$s</string>
+    <string name="receiver_subtitle_connected_fmt">Playing from %1$s · %2$d pkts</string>
+    <string name="receiver_subtitle_connected_idle_fmt">Connected to %1$s · waiting for audio</string>
     <string name="receiver_make_discoverable">Make Discoverable</string>
     <string name="receiver_volume_label">Receiver Volume</string>
     <string name="receiver_mute_button">Mute Speaker</string>

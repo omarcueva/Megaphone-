@@ -39,6 +39,40 @@ object TtsAudioDecoder {
         return if (mono.isNotEmpty()) PcmWavAudio(sampleRateHz, mono) else null
     }
 
+    /**
+     * Decodes captured `onAudioAvailable` bytes, handling engines that unexpectedly wrap
+     * raw chunks in a RIFF/WAVE header instead of sending headerless PCM.
+     */
+    fun decodeCapturedBytes(
+        bytes: ByteArray,
+        sampleRateHz: Int,
+        encoding: Int,
+        channelCount: Int
+    ): PcmWavAudio? {
+        if (bytes.isEmpty()) return null
+        if (bytes.size >= 12 &&
+            bytes[0] == 'R'.code.toByte() &&
+            bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() &&
+            bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'W'.code.toByte() &&
+            bytes[9] == 'A'.code.toByte() &&
+            bytes[10] == 'V'.code.toByte() &&
+            bytes[11] == 'E'.code.toByte()
+        ) {
+            return WavPcmParser.parse(bytes)
+        }
+        return decodeRawStream(bytes, sampleRateHz, encoding, channelCount)
+    }
+
+    fun hasAudibleAudio(samples: ShortArray, minAbsLevel: Int = 4): Boolean {
+        for (s in samples) {
+            val v = s.toInt()
+            if (v > minAbsLevel || v < -minAbsLevel) return true
+        }
+        return false
+    }
+
     internal fun decodePcm16(bytes: ByteArray, channelCount: Int): ShortArray? {
         val frameSize = channelCount * 2
         val frameCount = bytes.size / frameSize

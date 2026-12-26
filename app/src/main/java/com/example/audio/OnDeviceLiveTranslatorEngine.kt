@@ -161,7 +161,7 @@ class OnDeviceLiveTranslatorEngine(
     private var isMuted: Boolean = false
 
     @Volatile
-    private var playOnLocalOutput: Boolean = true
+    private var playOnLocalOutput: Boolean = false
 
     @Volatile
     private var bluetoothRouteEnabled: Boolean = true
@@ -461,7 +461,8 @@ class OnDeviceLiveTranslatorEngine(
     }
 
     private fun isEchoSuppressed(): Boolean {
-        if (!playOnLocalOutput) return false
+        val playingLocally = playOnLocalOutput || !BluetoothPeerManager.hasConnectedPeers()
+        if (!playingLocally) return false
         if (outputQueue.isSpeaking()) return true
         val elapsed = System.currentTimeMillis() - lastLocalSpeechEndedMs
         return elapsed in 0 until LOCAL_ECHO_COOLDOWN_MS
@@ -970,22 +971,37 @@ class OnDeviceLiveTranslatorEngine(
         }
 
         var wavBytes: ByteArray? = null
+        var silentStream: PcmWavAudio? = null
+        var silentWav: PcmWavAudio? = null
         try {
-            if (!isSessionActive(gen) || isMuted || outcome?.stopped == true) {
+            if (!isSessionActive(gen) || isMuted) {
                 return
             }
 
-            // Path 1: prefer in-memory PCM/float chunks captured via onBeginSynthesis + onAudioAvailable.
+            // Path 1: prefer audible in-memory PCM/float chunks captured via onBeginSynthesis + onAudioAvailable.
             if (!streamOverflow && rawBytes.isNotEmpty()) {
-                val rawParsed = TtsAudioDecoder.decodeRawStream(
+                val rawParsed = TtsAudioDecoder.decodeCapturedBytes(
                     bytes = rawBytes,
                     sampleRateHz = streamRate,
                     encoding = streamFormat,
                     channelCount = streamChannels
                 )
-                if (rawParsed != null && isSessionActive(gen) && !isMuted) {
-                    outputQueue.enqueue(rawParsed.monoSamples, rawParsed.sampleRateHz)
-                    return
+                if (rawParsed != null) {
+                    if (TtsAudioDecoder.hasAudibleAudio(rawParsed.monoSamples)) {
+                        if (isSessionActive(gen) && !isMuted) {
+                            if (!outputQueue.isRunning()) {
+                                outputQueue.start()
+                            }
+                            Log.i(
+                                TAG,
+                                "Enqueuing raw TTS audio (${rawParsed.monoSamples.size} samples @ ${rawParsed.sampleRateHz}Hz, peers=${BluetoothPeerManager.hasConnectedPeers()})"
+                            )
+                            outputQueue.enqueue(rawParsed.monoSamples, rawParsed.sampleRateHz)
+                        }
+                        return
+                    } else {
+                        silentStream = rawParsed
+                    }
                 }
             }
 
@@ -999,9 +1015,22 @@ class OnDeviceLiveTranslatorEngine(
                 if (tempWav.exists()) runCatching { tempWav.readBytes() }.getOrNull() else null
             }
             val parsedWav = wavBytes?.let { WavPcmParser.parse(it) }
-            if (parsedWav != null && isSessionActive(gen) && !isMuted) {
-                outputQueue.enqueue(parsedWav.monoSamples, parsedWav.sampleRateHz)
-                return
+            if (parsedWav != null) {
+                if (TtsAudioDecoder.hasAudibleAudio(parsedWav.monoSamples)) {
+                    if (isSessionActive(gen) && !isMuted) {
+                        if (!outputQueue.isRunning()) {
+                            outputQueue.start()
+                        }
+                        Log.i(
+                            TAG,
+                            "Enqueuing WAV TTS audio (${parsedWav.monoSamples.size} samples @ ${parsedWav.sampleRateHz}Hz, peers=${BluetoothPeerManager.hasConnectedPeers()})"
+                        )
+                        outputQueue.enqueue(parsedWav.monoSamples, parsedWav.sampleRateHz)
+                    }
+                    return
+                } else {
+                    silentWav = parsedWav
+                }
             }
         } finally {
             runCatching { tempWav.delete() }
@@ -1010,7 +1039,8 @@ class OnDeviceLiveTranslatorEngine(
         if (!isSessionActive(gen) || isMuted) return
 
         // Path 3: if no Android Speaker peers are connected, let the engine speak locally as a last resort.
-        if (!BluetoothPeerManager.hasConnectedPeers() && playOnLocalOutput) {
+        if (!BluetoothPeerManager.hasConnectedPeers()) {
+            Log.w(TAG, "No connected peers; attempting local engine.speak() fallback")
             if (speakLocallyFallback(engine, text, utteranceId, gen)) {
                 return
             }
@@ -1021,7 +1051,9 @@ class OnDeviceLiveTranslatorEngine(
         val engineLabel = activeTtsEngineName ?: "default"
         val diagnostic = when {
             outcome == null -> "TTS timed out ($engineLabel)"
+            outcome.stopped -> "TTS synthesis interrupted ($engineLabel)"
             outcome.errorCode != null -> "TTS error ${outcome.errorCode} ($engineLabel)"
+            silentStream != null || silentWav != null -> "TTS produced silence ($engineLabel)"
             wavBytes != null && wavBytes.isNotEmpty() -> "TTS audio unreadable (${WavPcmParser.describeHeader(wavBytes)})"
             rawBytes.isNotEmpty() -> "TTS stream unreadable (fmt=$streamFormat rate=$streamRate ch=$streamChannels bytes=${rawBytes.size})"
             else -> "TTS produced no audio ($engineLabel)"

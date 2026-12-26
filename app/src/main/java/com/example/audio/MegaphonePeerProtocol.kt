@@ -201,12 +201,19 @@ object MegaphonePeerProtocol {
 
     private fun readFully(input: InputStream, dest: ByteArray, offset: Int, length: Int): Boolean {
         var readTotal = 0
+        var consecutiveZeroReads = 0
         while (readTotal < length) {
             val n = input.read(dest, offset + readTotal, length - readTotal)
             if (n < 0) return false
             if (n == 0) {
-                throw EOFException("Unexpected zero-byte read")
+                consecutiveZeroReads++
+                if (consecutiveZeroReads >= 8) {
+                    throw EOFException("Repeated zero-byte reads on Bluetooth stream")
+                }
+                Thread.yield()
+                continue
             }
+            consecutiveZeroReads = 0
             readTotal += n
         }
         return true
@@ -225,13 +232,34 @@ class PcmDownsampler(
     private var accumulator: Double = 0.0
     private var runningSum: Double = 0.0
     private var runningCount: Int = 0
+    private var upsamplePhase: Double = 0.0
+    private var prevSample: Double = 0.0
+    private var hasPrevSample: Boolean = false
 
     fun process(input: ShortArray, inputCount: Int, output: ShortArray): Int {
         if (inputCount <= 0) return 0
-        if (step <= 1.0001) {
+        if (step in 0.999..1.0001) {
             val copyCount = inputCount.coerceAtMost(output.size)
             System.arraycopy(input, 0, output, 0, copyCount)
             return copyCount
+        }
+
+        if (step < 0.999) {
+            // Linear interpolation upsampler (e.g., 8 kHz or 11.025 kHz TTS -> 16 kHz peer stream)
+            var outIndex = 0
+            for (i in 0 until inputCount) {
+                val curr = input[i].toDouble()
+                val prev = if (hasPrevSample) prevSample else curr
+                while (upsamplePhase < 1.0 && outIndex < output.size) {
+                    val sample = prev + (curr - prev) * upsamplePhase
+                    output[outIndex++] = sample.toInt().coerceIn(-32768, 32767).toShort()
+                    upsamplePhase += step
+                }
+                upsamplePhase -= 1.0
+                prevSample = curr
+                hasPrevSample = true
+            }
+            return outIndex
         }
 
         var outIndex = 0
@@ -256,5 +284,8 @@ class PcmDownsampler(
         accumulator = 0.0
         runningSum = 0.0
         runningCount = 0
+        upsamplePhase = 0.0
+        prevSample = 0.0
+        hasPrevSample = false
     }
 }

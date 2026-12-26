@@ -112,8 +112,11 @@ class MegaphoneViewModel(application: Application) : AndroidViewModel(applicatio
     fun selectMode(mode: AppMode) {
         if (appModeState.value == mode) return
         val engine = MegaphoneStateHolder.state.value
-        if (mode == AppMode.RECEIVE && engine.isBroadcasting) {
-            MegaphoneService.stop(appContext)
+        if (mode == AppMode.RECEIVE) {
+            if (engine.isBroadcasting) {
+                MegaphoneService.stop(appContext)
+            }
+            BluetoothPeerManager.disconnectAllPeers()
         } else if (mode == AppMode.BROADCAST && engine.receiverState.isListening) {
             MegaphoneReceiverService.stop(appContext)
         }

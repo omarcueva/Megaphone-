@@ -307,6 +307,7 @@ fun MegaphoneScreen(
                                     PeerDevicesCard(
                                         peers = engine.peerDevices,
                                         connectedCount = engine.connectedPeerCount,
+                                        framesSent = engine.peerAudioFramesSent,
                                         bluetoothEnabled = engine.bluetoothEnabledOnPhone,
                                         hasBluetoothPermissions = hasAllBtPerms,
                                         isScanning = engine.isScanningPeers,
@@ -368,6 +369,7 @@ fun MegaphoneScreen(
                             PeerDevicesCard(
                                 peers = engine.peerDevices,
                                 connectedCount = engine.connectedPeerCount,
+                                framesSent = engine.peerAudioFramesSent,
                                 bluetoothEnabled = engine.bluetoothEnabledOnPhone,
                                 hasBluetoothPermissions = hasAllBtPerms,
                                 isScanning = engine.isScanningPeers,

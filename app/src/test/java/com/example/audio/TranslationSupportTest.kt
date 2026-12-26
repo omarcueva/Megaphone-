@@ -234,6 +234,24 @@ class TranslationSupportTest {
     }
 
     @Test
+    fun `tts audio decoder parses RIFF-wrapped stream bytes and detects silence`() {
+        val samples = shortArrayOf(0, 800, -800, 1600)
+        val wav = buildWav(22050, 1, 16, 1, samples)
+        val parsed = TtsAudioDecoder.decodeCapturedBytes(
+            bytes = wav,
+            sampleRateHz = 0,
+            encoding = 0,
+            channelCount = 0
+        )
+        assertNotNull(parsed)
+        assertEquals(22050, parsed!!.sampleRateHz)
+        assertArrayEquals(samples, parsed.monoSamples)
+
+        assertFalse(TtsAudioDecoder.hasAudibleAudio(shortArrayOf(0, 0, 2, -3)))
+        assertTrue(TtsAudioDecoder.hasAudibleAudio(shortArrayOf(0, 0, 120, 0)))
+    }
+
+    @Test
     fun `translated 24kHz wav flows cleanly through downsampler and peer protocol`() {
         val sourceSamples = ShortArray(480) { i -> ((i * 50) % 10000 - 5000).toShort() } // 20ms @ 24kHz
         val wav = buildWav(24000, 1, 16, 1, sourceSamples)

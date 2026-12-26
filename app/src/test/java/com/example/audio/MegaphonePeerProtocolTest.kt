@@ -87,4 +87,62 @@ class MegaphonePeerProtocolTest {
         assertEquals(5, outCount)
         assertArrayEquals(input, output)
     }
+
+    @Test
+    fun `downsampler upsamples 8kHz linearly to 16kHz`() {
+        val resampler = PcmDownsampler(inputSampleRateHz = 8000, outputSampleRateHz = 16000)
+        val input = shortArrayOf(0, 1000, 2000)
+        val output = ShortArray(16)
+
+        val outCount = resampler.process(input, input.size, output)
+        assertEquals(6, outCount)
+        assertArrayEquals(shortArrayOf(0, 0, 0, 500, 1000, 1500), output.copyOf(outCount))
+    }
+
+    @Test
+    fun `downsampler reduces 22050Hz TTS slice cleanly to ~320 samples at 16kHz`() {
+        val resampler = PcmDownsampler(inputSampleRateHz = 22050, outputSampleRateHz = 16000)
+        val input = ShortArray(441) { i -> ((i * 30) % 8000).toShort() }
+        val output = ShortArray(441)
+
+        val outCount = resampler.process(input, input.size, output)
+        assertTrue("Expected ~320 samples at 16kHz, got $outCount", outCount in 319..321)
+    }
+
+    @Test
+    fun `readNextPacket survives transient zero-byte reads`() {
+        val payload = shortArrayOf(123, -456, 789)
+        val wire = ByteArray(MegaphonePeerProtocol.HEADER_SIZE + payload.size * 2)
+        MegaphonePeerProtocol.encodePcm16Into(wire, payload, payload.size, sequence = 9, isMuted = false)
+
+        val flakyStream = object : java.io.InputStream() {
+            private var pos = 0
+            private var injectedZero = false
+
+            override fun read(): Int {
+                if (pos >= wire.size) return -1
+                return wire[pos++].toInt() and 0xFF
+            }
+
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (pos >= wire.size) return -1
+                if (!injectedZero && pos >= 4) {
+                    injectedZero = true
+                    return 0
+                }
+                val count = minOf(len, 2, wire.size - pos)
+                System.arraycopy(wire, pos, b, off, count)
+                pos += count
+                return count
+            }
+        }
+
+        val packet = MegaphonePeerProtocol.readNextPacket(flakyStream)
+        assertNotNull(packet)
+        assertEquals(9, packet!!.sequence)
+        val decoded = ShortArray(payload.size)
+        val decodedCount = MegaphonePeerProtocol.decodePcm16(packet.payload, packet.payloadLength, decoded)
+        assertEquals(payload.size, decodedCount)
+        assertArrayEquals(payload, decoded)
+    }
 }
